@@ -1,0 +1,35 @@
+---
+import StoreBadge from 'daysite/components/StoreBadge.astro';
+import { sanitizeDescription } from 'daysite/html';
+import { accent, catalogPath, listing } from '../catalog.mjs';
+import { res } from '../generated/resources.mjs';
+const { app, locale } = Astro.props;
+const ui = res.str(locale);
+const { title, subtitle, description, notes, shots, website, gallery } = listing(app, locale);
+---
+<div class="wrap detail" style={`--app-accent: ${accent(app)}`}>
+  <nav class="breadcrumb"><a href={catalogPath(locale)}>{ui.all_apps()}</a><span aria-hidden="true">/</span><bdi>{title}</bdi></nav>
+  <header class="detail-banner">
+    {app.icon && <img class="detail-icon" src={app.icon} width="120" height="120" alt="" />}
+    <div><h1>{title}</h1>{subtitle && <p>{subtitle}</p>}<a class="site-button" href={website}>{ui.website()}</a></div>
+  </header>
+  <div class="detail-grid">
+    <div class="app-copy">
+      {!!shots.length && <section><div class="section-heading"><h2>{ui.screenshots()}</h2>{gallery && <a href={gallery}>{ui.gallery()}</a>}</div>
+        <div class="screens">{shots.map(shot => <a href={shot.url} aria-label={shot.title || ui.screenshots()}>
+          <img loading="lazy" decoding="async" src={shot.url} alt={shot.title || ''} width={shot.width} height={shot.height} />
+        </a>)}</div>
+      </section>}
+      {description && <section><h2>{ui.overview()}</h2><div class="listing-text" set:html={sanitizeDescription(description)}></div></section>}
+      {notes && <section><h2>{ui.release()}</h2><div class="listing-text" set:html={sanitizeDescription(notes)}></div></section>}
+    </div>
+    <aside class="install">
+      {(app.stores.apple || app.stores.google) && <div class="install-group"><h2>{ui.stores()}</h2><div class="store-badges">
+        {app.stores.apple && <StoreBadge store="apple" href={app.stores.apple} locale={locale} height="2.4rem" />}
+        {app.stores.google && <StoreBadge store="google" href={app.stores.google} locale={locale} height="2.4rem" />}
+      </div></div>}
+      <div class="install-group"><a href={app.release}>{ui.version(app.version)}</a><a href={app.source + '/tree/' + app.commit}>{ui.source()}</a></div>
+      {app.marketplace && <div class="install-group"><h3>{ui.marketplace()}</h3><p>{ui.marketplace_version(app.marketplace.version)}</p></div>}
+    </aside>
+  </div>
+</div>

@@ -39,3 +39,7 @@ pnpm-debug.log*
 
 # jetbrains setting folder
 .idea/
+
+# Release registry snapshot, thumbnail cache and Astro public staging directory
+.catalog/
+.site-public/

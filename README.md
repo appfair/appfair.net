@@ -1,96 +1,35 @@
-# appfair.net
+# App Fair catalog
 
-The App Fair Project catalog site. Aggregates every published app in the
-[`appfair`](https://github.com/appfair) GitHub org into a single landing
-page, with a per-app sub-page for each one — generated from the appindex.json
-that each app's release pipeline ships.
+appfair.net is the public directory of apps distributed through the App Fair. Visitors can browse in 13 languages, view release screenshots, open an app’s own Day website, and follow verified store listings. The machine-readable directory is available at `/catalog.json`. The English catalog lives at `/`, other languages at `/{locale}/`, and each app at `/{locale}/apps/{token}/`.
 
-## How it works
+## Build locally
 
-1. `scripts/aggregate.mjs` lists every repository in the
-   [`appfair`](https://github.com/appfair) GitHub org via the API, keeps
-   only the **forks** (which is how App Fair catalogues each app — e.g.
-   [`appfair/Net-Skip`](https://github.com/appfair/Net-Skip) is a fork of
-   [`Net-Skip/Net-Skip`](https://github.com/Net-Skip/Net-Skip)), fetches
-   `https://github.com/appfair/<repo>/releases/latest/download/appindex.json`
-   from each, and merges them. The result is written to two places:
-   - `site/appindex.json` — build input for the appland template
-     (multi-app mode).
-   - `site/public/appindex.v1.json` — copy that ships with the static
-     site, downloadable from
-     <https://appfair.net/appindex.v1.json>.
-
-   Forks whose latest release doesn't yet publish an appindex.json are
-   silently skipped.
-2. The [`appfair/appland`](https://github.com/appfair/appland) Astro template
-   is checked out into `site/appland`.
-3. `astro build` reads `site/siteinfo.yaml` and `site/appindex.json` and
-   emits a localized landing page at `/{locale}/` plus per-app pages at
-   `/{locale}/apps/{repo}/`.
-4. `scripts/fdroid-mirror.mjs` derives the **curated F-Droid repository**
-   (see [`fdroid/README.md`](fdroid/README.md)): it filters the official
-   `https://f-droid.org/repo/index-v2.json` down to the ~100 reproducible,
-   upstream-signed, well-known apps in `fdroid/curated.yaml` (which also
-   defines the star-ranked default sort order published as the index's
-   top-level `rank` array), and
-   `scripts/fdroid-sign.sh` signs the result F-Droid-style with the repo
-   key held in GitHub secrets. Served at <https://appfair.net/repo/>
-   (add-repo URL: `https://appfair.net/repo?fingerprint=…`). APK binaries
-   are not mirrored — clients download them from the official f-droid.org
-   mirror pool and verify them against the sha256 in our signed index.
-5. `.github/workflows/aggregate.yml` runs the above hourly on a cron.
-
-## Layout
-
-```
-appfair.net/
-├── .github/workflows/aggregate.yml   # hourly poll + build + deploy
-├── scripts/aggregate.mjs             # GH org → site/appindex.json
-├── scripts/fdroid-mirror.mjs         # f-droid.org index → curated site/public/repo/
-├── scripts/fdroid-sign.sh            # entry.json → signed entry.jar
-├── fdroid/
-│   ├── curated.yaml                  # the curated ~100-app subset, star-ranked
-│   └── README.md                     # criteria, key setup, caveats
-└── site/
-    ├── siteinfo.yaml                 # template config (title, host, etc.)
-    ├── public/                       # static files copied into the build
-    │   ├── appindex.v1.json          # generated copy — served at /appindex.v1.json
-    │   └── repo/                     # generated F-Droid repo; gitignored
-    ├── appindex.json                 # generated build input; gitignored
-    └── appland/                      # template; gitignored, fetched in CI
-```
-
-## Local development
-
-If you have the [`appland`](https://github.com/appfair/appland) template
-checked out as a sibling of this repo (i.e. `../appland/` exists), the
-quickest path is:
+Use Node.js 24 or later, npm, and a tar implementation with xz support. Run these commands from this checkout.
 
 ```sh
-scripts/dev.sh
+npm ci
+npm test
+npm run build
+npm run preview -- --host localhost --port 4334
 ```
 
-That script aggregates the catalog, mirrors `../appland/` into
-`site/appland/` (preserving `node_modules` between runs so subsequent
-launches are fast), copies `site/public/` into the template, runs
-`npm install` the first time only, and starts `astro dev` at
-<http://localhost:4321/>.
+Open <http://localhost:4334/>. On systems where Sharp detects a separately installed libvips, use `SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm ci` to select the packaged binary.
 
-If the template isn't checked out locally, run the steps manually:
+The build fetches the current registry and release assets over HTTPS. An optional `GITHUB_TOKEN` raises the GitHub API rate limit. After the first successful refresh, `npm run dev` serves the current snapshot with hot reload, and `npm run render` rebuilds the static pages offline. Run `npm run aggregate` to update the snapshot before starting either command.
 
-```sh
-# 1. Aggregate the catalog (writes site/appindex.json)
-node scripts/aggregate.mjs
+## Where the data comes from
 
-# 2. Vendor the template
-git clone https://github.com/appfair/appland site/appland
+- The aggregator reads `apps/*.yaml`, `state/published.json`, and `marketplace.yaml` at one revision of the [submission registry](https://github.com/appfair/appfair-apps). A directory entry needs both a current submission file and a published record. While a new release is pending, the published tag stays visible. Its Git tag must resolve to the commit that was reviewed.
+- Each published tag supplies its Day `storefront.json` and release gallery. The directory uses the publisher’s localized names, descriptions, release notes, and image order. Icons come from the reviewed commit. Thumbnails are generated from the tagged screenshot archives and checked against the gallery digests.
+- The reviewed `website/site.toml` supplies the canonical app website, its base path, and any explicit locale selection. The directory uses the same Day route helpers and store badges as the generated app sites. The App Fair mark and project footer come from the pinned App Fair website theme.
+- Store links require both a published distribution channel and a matching public listing in the US storefront. An Apple App Store or Google Play listing establishes availability. Its store rollout may have a different version from the reviewed tag.
+- For alternative iOS distribution, the aggregator joins the registry’s marketplace mapping with the [live marketplace catalog](https://api.appfair.cloud/v1/catalog) by repository, Apple item ID, and bundle ID. The detail page shows the notarized package’s version separately.
 
-# 3. Run the dev server
-cd site/appland
-npm install
-npm run dev
-```
+A complete refresh writes `.catalog/catalog.json` and content-addressed WebP images under `.catalog/media/`. Failed refreshes leave the last complete snapshot available. Astro emits the storefront into `dist/`. The GitHub Pages workflow runs hourly, on pushes to main, manually, and on `catalog-published` or `marketplace-updated` repository dispatches. A failed build leaves the previous deployment in place.
 
-## License
+## Repository layout
 
-CC0 1.0 Universal — see [LICENSE](LICENSE).
+- `scripts/aggregate.mjs` builds the catalog. Its tests use synthetic release and registry fixtures.
+- `src/components/` contains the catalog, app detail, and shared layout. `src/strings.json` holds the UI translations. Run `npm run resources` after changing them.
+- `site/public/marketplace/` supplies the marketplace certificates and license resolution page.
+- The deployment also builds the independent [curated Android package repository](fdroid/README.md). Its packages do not become App Fair catalog entries.

@@ -1,0 +1,22 @@
+---
+import Layout from '../components/Layout.astro';
+import Catalog from '../components/Catalog.astro';
+import AppDetail from '../components/AppDetail.astro';
+import { apps, catalogPath, listing } from '../catalog.mjs';
+import { locales, res } from '../generated/resources.mjs';
+
+export function getStaticPaths() {
+  return locales.flatMap(locale => [undefined, ...apps].map(app => ({
+    params: { path: catalogPath(locale, app).slice(1, -1) || undefined },
+    props: { locale, app },
+  })));
+}
+
+const { locale, app } = Astro.props;
+const ui = res.str(locale);
+const copy = app && listing(app, locale);
+const title = copy ? copy.title + ' · ' + ui.title() : ui.title();
+---
+<Layout locale={locale} app={app} title={title} description={copy?.subtitle || ui.intro()}>
+  {app ? <AppDetail locale={locale} app={app} /> : <Catalog locale={locale} />}
+</Layout>

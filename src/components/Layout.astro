@@ -1,0 +1,62 @@
+---
+import { localeInfo } from 'daysite/i18n';
+import ThemeToggle from 'daysite/components/ThemeToggle.astro';
+import { res as brand } from 'appfair-appsite/src/generated/resources.mjs';
+import 'appfair-appsite/src/theme.css';
+import '../style.css';
+import { locales, res } from '../generated/resources.mjs';
+import { catalogPath } from '../catalog.mjs';
+
+const { locale, app, title, description } = Astro.props;
+const ui = res.str(locale);
+const brandUi = brand.str(locale);
+const language = localeInfo(locale, 'en');
+const languages = locales.map(code => localeInfo(code, 'en'));
+const canonical = (code) => new URL(catalogPath(code, app), Astro.site);
+const project = 'https://appfair.org/';
+---
+<!doctype html>
+<html lang={locale} dir={language.rtl ? 'rtl' : 'ltr'}>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <script is:inline>
+    // Resolve the Day picker’s saved preference before the first paint.
+    (() => {
+      let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      try {
+        const saved = localStorage.getItem('appland-theme');
+        if (saved === 'light' || saved === 'dark') theme = saved;
+      } catch {}
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
+  <meta name="description" content={description} />
+  <title>{title}</title>
+  <link rel="canonical" href={canonical(locale)} />
+  {locales.map(code => <link rel="alternate" hreflang={code} href={canonical(code)} />)}
+  <link rel="alternate" hreflang="x-default" href={canonical('en')} />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+</head>
+<body>
+  <a class="skip" href="#content">{ui.skip()}</a>
+  <header class="masthead"><div class="wrap bar">
+    <a class="appfair-brand" href={catalogPath(locale)}><span class="appfair-mark" aria-hidden="true" set:html={brand.vectors.app_fair_logo()}></span>{brandUi.brand_name()}</a>
+    <nav class="site-nav">
+      <a href={catalogPath(locale)} aria-current={app ? undefined : 'page'}>{ui.catalog()}</a>
+      <a href={project}>{ui.about()}</a>
+    </nav>
+    <details class="languages">
+      <summary aria-label={ui.language() + ' · ' + language.nativeName}><span aria-hidden="true" class="globe"></span>{language.nativeName}</summary>
+      <nav aria-label={ui.language()}>{languages.map(lang => <a href={catalogPath(lang.code, app)} hreflang={lang.code} lang={lang.code} dir={lang.rtl ? 'rtl' : 'ltr'} aria-current={lang.code === locale ? 'true' : undefined}>{lang.nativeName}</a>)}</nav>
+    </details>
+    <div class="theme-picker"><ThemeToggle locale={locale} /></div>
+  </div></header>
+  <main id="content"><slot /></main>
+  <footer class="appfair-footer"><div class="wrap appfair-footer-inner">
+    <div><strong>{ui.project()}</strong><p set:html={brandUi.footer_information()}></p></div>
+    <nav class="footer-links"><a href="/catalog.json">{ui.catalog_data()}</a><a href="https://appfair.org/newsletter/">{ui.newsletter()}</a></nav>
+  </div></footer>
+</body>
+</html>

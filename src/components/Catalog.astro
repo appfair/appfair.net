@@ -1,0 +1,31 @@
+---
+import { apps, accent, catalogPath, listing } from '../catalog.mjs';
+import { res } from '../generated/resources.mjs';
+const { locale } = Astro.props;
+const ui = res.str(locale);
+const entries = apps.map(app => ({ app, ...listing(app, locale) }))
+  .sort((a, b) => a.title.localeCompare(b.title, locale));
+---
+<section class="wrap collection" aria-labelledby="collection-heading">
+  <div class="section-heading">
+    <h1 id="collection-heading">{ui.all_apps()}</h1>
+    <span class="count">{ui.app_count(entries.length)}</span>
+  </div>
+  <div class="cards">{entries.map(({ app, title, subtitle, shots }) =>
+    <article class="card" style={`--app-accent: ${accent(app)}`}>
+      <a class="card-link" href={catalogPath(locale, app)} aria-label={title}>
+        <div class="card-art" aria-hidden="true">
+          {shots.length ? <div class="previews">{shots.slice(0, 2).map(shot => <img src={shot.url} alt="" width={shot.width} height={shot.height} decoding="async" />)}</div>
+            : app.icon && <img class="cover-icon" src={app.icon} alt="" width="80" height="80" />}
+        </div>
+        <div class="card-body">
+          <div class="card-id">{app.icon && <img class="app-icon" src={app.icon} width="44" height="44" alt="" />}<h2>{title}</h2></div>
+          {subtitle && <p>{subtitle}</p>}
+          {(app.stores.apple || app.stores.google) && <div class="channels">
+            {app.stores.apple && <span>{ui.store_apple()}</span>}
+            {app.stores.google && <span>{ui.store_google()}</span>}
+          </div>}
+        </div>
+      </a>
+    </article>)}</div>
+</section>

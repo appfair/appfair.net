@@ -2,12 +2,23 @@
   "name": "appfair.net",
   "private": true,
   "type": "module",
-  "description": "App Fair catalog site build scripts",
+  "description": "The App Fair app catalog",
   "scripts": {
+    "resources": "node scripts/generate-resources.mjs",
     "aggregate": "node scripts/aggregate.mjs",
+    "render": "astro build",
+    "build": "npm run resources && npm run aggregate && npm run render",
+    "dev": "astro dev",
+    "preview": "astro preview",
+    "test": "node scripts/generate-resources.mjs --check && node --test scripts/*.test.mjs",
     "fdroid": "node scripts/fdroid-mirror.mjs"
   },
   "dependencies": {
+    "appfair-appsite": "https://codeload.github.com/appfair/appsite/tar.gz/c082fda76c0e432984c5b5f8748f7c6137723e0f",
+    "astro": "5.18.2",
+    "daysite": "https://codeload.github.com/daybrite/daysite/tar.gz/dc3e7b9c33995a0271aa9d4b53ae64c2b0d9d8e5",
+    "sharp": "^0.34.5",
+    "smol-toml": "^1.4.2",
     "yaml": "^2.8.0"
   }
 }
