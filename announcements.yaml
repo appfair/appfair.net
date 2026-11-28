@@ -1,0 +1,22 @@
+# Copyright © The Daybrite Project
+# SPDX-License-Identifier: MPL-2.0
+#
+# Announcements for the App Fair page inside installed apps. scripts/aggregate.mjs validates
+# this list and publishes it in https://appfair.net/api/v1/apps.json. The "Client feed"
+# section of README.md describes every key.
+#
+# An entry needs a unique `id` and English `title` and `body` text. More locales, `url`,
+# `platforms`, `from` and `until` are optional. An entry has this shape:
+#
+#   - id: example-2027-01
+#     title:
+#       en: Example title
+#       fr: Titre d’exemple
+#     body:
+#       en: One or two sentences of plain text.
+#     url: https://appfair.net/
+#     platforms: [ios, android]
+#     from: "2027-01-01"
+#     until: "2027-01-31"
+
+announcements: []

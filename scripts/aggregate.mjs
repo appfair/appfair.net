@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { parse as parseToml } from 'smol-toml';
 import { parse as parseYaml } from 'yaml';
+import astro from '../astro.config.mjs';
 
 // Use the same storefront transforms as the pinned Day website generator.
 const generator = new URL('../scripts/generate-appindex.mjs', import.meta.resolve('daysite/config'));
@@ -17,6 +18,10 @@ const exec = promisify(execFile);
 const registry = 'appfair/appfair-apps';
 const api = 'https://api.github.com/repos/';
 const defaultOutput = fileURLToPath(new URL('../.catalog/', import.meta.url));
+const defaultAnnouncements = fileURLToPath(new URL('../announcements.yaml', import.meta.url));
+// The client feed is read by installed apps, so its URLs carry the origin Astro publishes to.
+const origin = new URL(astro.site).origin;
+const feedDirectory = 'api/v1';
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const raw = (repo, sha, path) => `https://raw.githubusercontent.com/${repo}/${sha}/${path}`;
 
@@ -86,12 +91,14 @@ async function verifiedStores(store, channels) {
       if (!/^\d+$/.test(id)) throw new Error(`Invalid Apple item ID ${id}`);
       const lookup = await json(`https://itunes.apple.com/lookup?id=${id}&country=us`);
       if (!Array.isArray(lookup.results)) throw new Error('Unrecognized Apple lookup response.');
-      if (lookup.results.some((app) => app.kind === 'software' && String(app.trackId) === id)) found.apple = url;
+      const listing = lookup.results.find((app) => app.kind === 'software' && String(app.trackId) === id);
+      // The store's own record names the bundle identifier of the app it distributes.
+      if (listing) found.apple = { url, id: typeof listing.bundleId === 'string' ? listing.bundleId : '' };
     } else if (key === 'google') {
       const res = await request(`${url}&hl=en&gl=US`, { optional: true });
       if (!res) return;
       const html = await res.text();
-      if (hasPlayListing(html, id)) found.google = url;
+      if (hasPlayListing(html, id)) found.google = { url, id };
       else if (!/requested URL was not found|[Ii]tem not found/i.test(html)) {
         // Consent, CAPTCHA and maintenance responses must not erase a working listing.
         throw new Error(`Google Play returned an unrecognized page for ${id}.`);
@@ -153,9 +160,89 @@ async function icon(repo, commit, token, media) {
   // The Day CLI's master icon lookup order.
   for (const file of ['icon.svg', 'day-icon.svg', 'icon.png']) {
     const res = await request(raw(repo, commit, `resource/icons/${file}`), { optional: true });
-    if (res) return (await optimized(Buffer.from(await res.arrayBuffer()), `${token}-icon`, 256, media)).url;
+    if (!res) continue;
+    const bytes = Buffer.from(await res.arrayBuffer());
+    return { url: (await optimized(bytes, `${token}-icon`, 256, media)).url, bytes };
   }
   throw new Error(`${repo}: missing Day app icon at ${commit}.`);
+}
+
+// One app of the client feed that installed apps download (README, "Client feed"). Schema 1
+// only gains optional keys. Removing or renaming a key requires a new api/v2 directory.
+async function feedApp(app, listings, art, icons) {
+  const png = await sharp(art).resize(128, 128, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+    .png({ compressionLevel: 9 }).toBuffer();
+  const file = `${app.token}-${sha256(png).slice(0, 16)}.png`;
+  await writeFile(join(icons, file), png);
+  const text = (map) => Object.fromEntries(Object.entries(map)
+    .filter(([, value]) => typeof value === 'string' && value.trim()));
+  const listing = ({ id, url }) => ({ ...(id ? { id } : {}), store: url });
+  const name = text(app.title);
+  name[app.defaultLocale] ??= app.token;
+  return {
+    token: app.token, locale: app.defaultLocale, name, summary: text(app.subtitle),
+    icon: `${origin}/${feedDirectory}/icons/${file}`,
+    // The English app page is the x-default route (appPageHref in daysite/routes).
+    page: `${origin}/en/apps/${encodeURIComponent(app.token)}/`,
+    ...(listings.apple ? { ios: listing(listings.apple) } : {}),
+    ...(listings.google ? { android: listing(listings.google) } : {}),
+  };
+}
+
+const announcementKeys = ['id', 'title', 'body', 'url', 'platforms', 'from', 'until'];
+const announcementPlatforms = ['ios', 'android', 'macos', 'windows', 'linux', 'web'];
+
+function isDay(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+export function validateAnnouncements(entries) {
+  if (!Array.isArray(entries)) throw new Error('Announcements must be a list.');
+  const seen = new Set();
+  return entries.map((entry, index) => {
+    const label = typeof entry?.id === 'string' && entry.id ? `"${entry.id}"` : `#${index + 1}`;
+    const fail = (problem) => { throw new Error(`Invalid announcement ${label}: ${problem}.`); };
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail('expected a mapping');
+    const unknown = Object.keys(entry).filter((key) => !announcementKeys.includes(key));
+    if (unknown.length) fail(`unknown key ${unknown.join(', ')}`);
+    if (typeof entry.id !== 'string' || !entry.id) fail('id must be a non-empty string');
+    if (seen.has(entry.id)) fail('the id is already used by another announcement');
+    seen.add(entry.id);
+    for (const field of ['title', 'body']) {
+      const text = entry[field];
+      if (!text || typeof text !== 'object' || Array.isArray(text) || typeof text.en !== 'string' ||
+          !Object.values(text).every((value) => typeof value === 'string' && value.trim())) {
+        fail(`${field} must map locale tags to text and include en`);
+      }
+    }
+    if (entry.url !== undefined && !(typeof entry.url === 'string' && URL.parse(entry.url)?.protocol === 'https:')) {
+      fail('url must be an https URL');
+    }
+    if (entry.platforms !== undefined && !(Array.isArray(entry.platforms) && entry.platforms.length &&
+        entry.platforms.every((name) => announcementPlatforms.includes(name)))) {
+      fail(`platforms must list one or more of ${announcementPlatforms.join(', ')}`);
+    }
+    for (const field of ['from', 'until']) {
+      if (entry[field] !== undefined && !isDay(entry[field])) fail(`${field} must be a YYYY-MM-DD date`);
+    }
+    if (entry.from > entry.until) fail('from is later than until');
+    return Object.fromEntries(announcementKeys.filter((key) => entry[key] !== undefined).map((key) => [key, entry[key]]));
+  });
+}
+
+// The announcements file is optional. A missing or empty file publishes an empty list.
+async function announcements(file) {
+  const text = await readFile(file, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  });
+  const data = parseYaml(text) ?? {};
+  if (typeof data !== 'object' || Array.isArray(data) || Object.keys(data).some((key) => key !== 'announcements')) {
+    throw new Error(`${file}: expected one top-level announcements list.`);
+  }
+  return validateAnnouncements(data.announcements ?? []);
 }
 
 function archivePath(photo, website) {
@@ -247,22 +334,28 @@ async function buildApp(submission, record, approved, market, stage) {
   ]);
   const failed = staged.find((entry) => entry.status === 'rejected');
   if (failed) throw failed.reason;
-  const [stores, appIcon, shots] = staged.map((entry) => entry.value);
+  const [listings, art, shots] = staged.map((entry) => entry.value);
+  const stores = Object.fromEntries(Object.entries(listings).map(([key, { url }]) => [key, url]));
   const siteLocales = site.locales ?? [...new Set([defaultLocale, ...storefront.locales, ...Object.keys(shots)])];
   if (!Array.isArray(siteLocales) || !siteLocales.length || !siteLocales.every((code) => typeof code === 'string')) {
     throw new Error(`${token}: invalid website locale list.`);
   }
   console.log(`${token} ${tag}: ${siteLocales.length} locale(s), ${Object.keys(stores).join(', ') || 'no live store listings'}`);
-  return {
+  const app = {
     token, title, subtitle, description, releaseNotes, defaultLocale, siteLocales, version, tag, commit,
     publishedAt: record.published, source, release, website, galleryEnabled: Boolean(gallery) && site['show-gallery'] !== false,
-    icon: appIcon, stores, screenshots: shots,
+    icon: art.url, stores, screenshots: shots,
     ...(site['accent-color'] ? { accent: site['accent-color'] } : {}),
     marketplace: marketplaceFor(repo, approved, market),
   };
+  // The client feed lists an app only while a store offers it.
+  const live = Object.keys(stores).length > 0;
+  return { app, feed: live ? await feedApp(app, listings, art.bytes, join(stage, 'icons')) : null };
 }
 
-export async function refresh(output = defaultOutput) {
+export async function refresh(output = defaultOutput, announcementsFile = defaultAnnouncements) {
+  // Reject an invalid announcement before any request is made.
+  const notices = await announcements(announcementsFile);
   const head = await json(`${api}${registry}/git/ref/heads/main`);
   const registryCommit = validatedSHA(head.object.sha);
   const [tree, published, approved, market] = await Promise.all([
@@ -279,26 +372,37 @@ export async function refresh(output = defaultOutput) {
   await mkdir(output, { recursive: true });
   const stage = await mkdtemp(join(output, '.refresh-'));
   try {
-    const media = join(stage, 'media');
+    const media = join(stage, 'media'), icons = join(stage, 'icons');
     await mkdir(media);
-    const apps = [];
+    await mkdir(icons);
+    const apps = [], feeds = new Map();
     for (const { path } of paths) {
       const token = path.slice('apps/'.length, -'.yaml'.length);
       const record = published.apps[token];
       if (!record) continue;
-      const app = await publishedSubmission(path, token, registryCommit, record);
-      apps.push(await buildApp(app, record, approved, market, stage));
+      const submission = await publishedSubmission(path, token, registryCommit, record);
+      const { app, feed } = await buildApp(submission, record, approved, market, stage);
+      apps.push(app);
+      if (feed) feeds.set(token, feed);
     }
     if (!apps.length) throw new Error('The registry has no published submissions.');
     apps.sort((a, b) => a.token.localeCompare(b.token, 'en'));
-    const data = { registryCommit, generatedAt: new Date().toISOString(), apps };
+    const generatedAt = new Date().toISOString();
+    const data = { registryCommit, generatedAt, apps };
     await writeFile(join(stage, 'catalog.json'), JSON.stringify(data, null, 2) + '\n');
+    const feed = { schema: 1, generated: generatedAt.replace(/\.\d+Z$/, 'Z'),
+      apps: apps.flatMap(({ token }) => feeds.get(token) ?? []), announcements: notices };
+    await writeFile(join(stage, 'apps.json'), JSON.stringify(feed, null, 2) + '\n');
     await mkdir(join(output, 'media'), { recursive: true });
-    // Publish content-addressed media first. Readers can continue using the previous
-    // JSON and its images until the one atomic rename switches to the new revision.
+    await mkdir(join(output, feedDirectory, 'icons'), { recursive: true });
+    // Publish content-addressed images first. Readers can continue using each previous
+    // JSON document and its images until its atomic rename switches it to the new revision.
     for (const file of await readdir(media)) await rename(join(media, file), join(output, 'media', file));
+    for (const file of await readdir(icons)) await rename(join(icons, file), join(output, feedDirectory, 'icons', file));
+    await rename(join(stage, 'apps.json'), join(output, feedDirectory, 'apps.json'));
     await rename(join(stage, 'catalog.json'), join(output, 'catalog.json'));
     console.log(`Refreshed ${apps.length} apps from ${registry}@${registryCommit}.`);
+    console.log(`The client feed lists ${feed.apps.length} app(s) and ${notices.length} announcement(s).`);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }

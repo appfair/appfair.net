@@ -4,6 +4,7 @@ import { defineConfig } from 'astro/config';
 
 const root = (path) => fileURLToPath(new URL(path, import.meta.url));
 const publicDir = root('./.site-public/');
+const feedFile = 'api/v1/apps.json';
 process.env.DAYSITE_PUBLIC_DIR = root('./node_modules/daysite/public/');
 
 export default defineConfig({
@@ -13,15 +14,16 @@ export default defineConfig({
   integrations: [{
     name: 'catalog-public-files',
     hooks: {
-      'astro:config:setup': ({ command }) => {
+      'astro:config:setup': ({ command, config }) => {
         if (command !== 'build' && command !== 'dev') return;
-        if (!existsSync(root('./.catalog/catalog.json'))) {
+        if (!['catalog.json', feedFile].every((file) => existsSync(root('./.catalog/' + file)))) {
           throw new Error('Run npm run aggregate to fetch the App Fair catalog.');
         }
         rmSync(publicDir, { recursive: true, force: true });
         mkdirSync(publicDir, { recursive: true });
         for (const [from, to] of [
           ['.catalog/catalog.json', 'catalog.json'],
+          ['.catalog/' + feedFile, feedFile],
           ['node_modules/daysite/public/badges', 'badges'],
           ['site/public/marketplace', 'marketplace'],
         ]) {
@@ -36,6 +38,23 @@ export default defineConfig({
           for (const path of new Set([app.icon, ...previews])) {
             if (!/^\/media\/[\w-]+\.webp$/.test(path)) throw new Error('Invalid catalog media path: ' + path);
             cpSync(root('.catalog' + path), publicDir + path.slice(1));
+          }
+        }
+        // The client feed names its icons by absolute URL. Ship the ones this snapshot lists.
+        mkdirSync(publicDir + 'api/v1/icons', { recursive: true });
+        for (const { icon } of JSON.parse(readFileSync(publicDir + feedFile, 'utf8')).apps) {
+          const { origin, pathname } = new URL(icon);
+          if (origin !== new URL(config.site).origin || !/^\/api\/v1\/icons\/[\w-]+\.png$/.test(pathname)) {
+            throw new Error('Invalid client feed icon: ' + icon);
+          }
+          cpSync(root('.catalog' + pathname), publicDir + pathname.slice(1));
+        }
+      },
+      // Installed apps keep opening the feed's page links. Stop the build when one has no page.
+      'astro:build:done': ({ dir }) => {
+        for (const { page } of JSON.parse(readFileSync(publicDir + feedFile, 'utf8')).apps) {
+          if (!existsSync(new URL('.' + new URL(page).pathname + 'index.html', dir))) {
+            throw new Error('The client feed links to a page the site does not render: ' + page);
           }
         }
       },

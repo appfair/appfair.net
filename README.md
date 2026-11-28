@@ -25,11 +25,72 @@ The build fetches the current registry and release assets over HTTPS. An optiona
 - Store links require both a published distribution channel and a matching public listing in the US storefront. An Apple App Store or Google Play listing establishes availability. Its store rollout may have a different version from the reviewed tag.
 - For alternative iOS distribution, the aggregator joins the registry’s marketplace mapping with the [live marketplace catalog](https://api.appfair.cloud/v1/catalog) by repository, Apple item ID, and bundle ID. The detail page shows the notarized package’s version separately.
 
-A complete refresh writes `.catalog/catalog.json` and content-addressed WebP images under `.catalog/media/`. Failed refreshes leave the last complete snapshot available. Astro emits the storefront into `dist/`. The GitHub Pages workflow runs hourly, on pushes to main, manually, and on `catalog-published` or `marketplace-updated` repository dispatches. A failed build leaves the previous deployment in place.
+A complete refresh writes `.catalog/catalog.json` and content-addressed WebP images under `.catalog/media/`. It also writes the client feed to `.catalog/api/v1/apps.json` and its PNG icons to `.catalog/api/v1/icons/`. Failed refreshes leave the last complete snapshot available. Astro emits the storefront into `dist/`. The GitHub Pages workflow runs hourly, on pushes to main, manually, and on `catalog-published` or `marketplace-updated` repository dispatches. A failed build leaves the previous deployment in place.
+
+## Client feed
+
+Apps distributed through the App Fair list the other apps on their App Fair settings page. They download `https://appfair.net/api/v1/apps.json`. Installed apps keep reading this address for years, so the feed has a versioned contract. `/catalog.json` has no schema version and changes with the website, so apps do not read it.
+
+```json
+{
+  "schema": 1,
+  "generated": "2026-11-27T10:00:00Z",
+  "apps": [
+    {
+      "token": "Fleet-Reader",
+      "locale": "en",
+      "name": { "en": "Fleet Reader" },
+      "summary": { "en": "RSS, Atom, and JSON feeds" },
+      "icon": "https://appfair.net/api/v1/icons/Fleet-Reader-1785e71e2bc3c812.png",
+      "page": "https://appfair.net/en/apps/Fleet-Reader/",
+      "ios": { "id": "org.appfair.app.FleetReader", "store": "https://apps.apple.com/app/id6832401867" },
+      "android": { "id": "org.appfair.app.FleetReader", "store": "https://play.google.com/store/apps/details?id=org.appfair.app.FleetReader" }
+    }
+  ],
+  "announcements": [
+    {
+      "id": "example-2027-01",
+      "title": { "en": "Example title" },
+      "body": { "en": "One or two sentences of plain text." },
+      "url": "https://appfair.net/",
+      "platforms": ["ios", "android"],
+      "from": "2027-01-01",
+      "until": "2027-01-31"
+    }
+  ]
+}
+```
+
+| Key | Value |
+| --- | --- |
+| `schema` | The integer `1`. |
+| `generated` | The time of the refresh in UTC, as `YYYY-MM-DDThh:mm:ssZ`. |
+| `apps` | The apps with at least one live store listing, in catalog order. |
+| `apps[].token` | The app’s token in the submission registry. |
+| `apps[].locale` | The app’s default locale. |
+| `apps[].name` | App names by locale tag. The default locale is always present. |
+| `apps[].summary` | One-line subtitles by locale tag. A locale without a subtitle is left out, so the map can be empty. |
+| `apps[].icon` | A 128×128 PNG. The file name carries a digest of the image, so a new icon has a new URL. |
+| `apps[].page` | The app’s page on appfair.net. |
+| `apps[].ios` | Present only when the App Store listing is verified. `store` is the listing URL. `id` is the bundle identifier the App Store reports, and is left out when the store reports none. |
+| `apps[].android` | Present only when the Google Play listing is verified. `store` is the listing URL and `id` is the package name. |
+| `announcements` | Notices for the same page. The list can be empty. |
+| `announcements[].id` | A unique string. |
+| `announcements[].title`, `body` | Text by locale tag. `en` is always present. |
+| `announcements[].url` | Optional HTTPS link. |
+| `announcements[].platforms` | Optional. Limits the notice to the listed platforms among `ios`, `android`, `macos`, `windows`, `linux`, and `web`. Without it the notice applies to every platform. |
+| `announcements[].from`, `until` | Optional first and last day of the notice, as `YYYY-MM-DD`. |
+
+Locale tags are the catalog’s, such as `en`, `pt-BR`, and `zh-CN`. Every URL is absolute and uses HTTPS. GitHub Pages serves the feed and its icons with its default CORS and cache headers.
+
+Schema 1 only ever gains optional keys, and clients ignore keys they do not know. Removing or renaming a key requires a new feed under `/api/v2/`. `/api/v1/apps.json` then stays in place for the apps that already read it.
+
+Announcements come from `announcements.yaml`. A missing file or an empty list publishes no announcements. The refresh stops with an error when an entry repeats an `id`, lacks English `title` or `body` text, has a `url` that is not HTTPS, names an unknown platform or key, or has a date that is not a calendar day.
 
 ## Repository layout
 
-- `scripts/aggregate.mjs` builds the catalog. Its tests use synthetic release and registry fixtures.
+- `scripts/aggregate.mjs` builds the catalog and the client feed. Its tests use synthetic release and registry fixtures.
+- `announcements.yaml` holds the announcements published in the client feed.
 - `src/components/` contains the catalog, app detail, and shared layout. `src/strings.json` holds the UI translations. Run `npm run resources` after changing them.
 - `site/public/marketplace/` supplies the marketplace certificates and license resolution page.
 - The deployment also builds the independent [curated Android package repository](fdroid/README.md). Its packages do not become App Fair catalog entries.
