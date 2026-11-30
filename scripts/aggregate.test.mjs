@@ -60,15 +60,19 @@ test('indexes only reviewed, published apps and preserves the snapshot when a ta
     [api + registry + '/git/trees/' + revision + '?recursive=1',
       { tree: [path, 'apps/Pending-App.yaml'].map((path) => ({ type: 'blob', path })) }],
     [registryRaw + 'state/published.json', { apps: { [token]: record, 'Removed-App': record } }],
-    [registryRaw + 'marketplace.yaml', { apps: {} }],
-    ['https://api.appfair.cloud/v1/catalog', { apps: [] }],
+    [registryRaw + 'marketplace.yaml', { apps: { '123': { repository: repo, 'bundle-id': 'example.installed' } } }],
+    ['https://api.appfair.cloud/v1/catalog', { apps: [{ repo, bundleId: 'example.installed',
+      appleItemId: '123', appleVersionId: '456', url: 'https://packages.example.test/123/',
+      shortVersion: '0.9.0', bundleVersion: '7', minimumSystemVersion: '18.0',
+      size: 1024, requiredDeviceCapabilities: ['arm64'], ageRatingRank: 0 }] }],
     // A newer submission has landed. Its release is still pending publication.
     [registryRaw + path, { ...manifest, tag: 'v1.1.0', commit: 'd'.repeat(40) }],
     [api + registry + '/commits?' + new URLSearchParams({ sha: revision, path, per_page: '100', page: '1' }),
       [{ sha: previous }]],
     [raw + registry + '/' + previous + '/' + path, manifest],
     [api + repo + '/commits/' + tag, { sha: reviewed }],
-    [source + '/releases/download/' + tag + '/storefront.json', { schema: 1, project: { version: '1.0.0' },
+    [source + '/releases/download/' + tag + '/storefront.json', { schema: 1,
+      project: { version: '1.0.0', build: 11, id: 'example.project', targets: ['ios-uikit', 'android-material'] },
       locales: ['en'], storefront: { metadata: { en: { name: 'Test App' } } } }],
     [source + '/releases/download/' + tag + '/gallery.json', { generator: 'day screenshot index',
       site: 'https://example.test/project', archive: { format: 'tar.xz', parts: [] }, screenshots: [], listings: {} }],
@@ -93,18 +97,39 @@ test('indexes only reviewed, published apps and preserves the snapshot when a ta
   // The app has no store listing, so the client feed is written without it.
   const feed = await readFile(join(directory, 'api/v1/apps.json'), 'utf8');
   assert.deepEqual(JSON.parse(feed).apps, []);
+  const indexFile = join(directory, 'appindex.v1.json');
+  const previousIndex = await readFile(indexFile, 'utf8');
+  const index = JSON.parse(previousIndex);
+  assert.equal(index.$schema, 'https://appfair.org/schemas/appindex/v1.json');
+  assert.equal(index.specVersion, '1.0');
+  assert.deepEqual(index.apps.map((app) => app.name), [token]);
+  const [{ platforms: { ios, android }, title }] = index.apps;
+  assert.equal(title.en, 'Test App');
+  assert.equal(ios.bundleIdentifier, 'example.installed');
+  assert.equal(ios.version, '0.9.0');
+  assert.equal(ios.buildNumber, '7');
+  assert.equal(ios.minimumSystemVersion, '18.0');
+  assert.deepEqual(ios.distribution.adp, { appleItemId: '123', appleVersionId: '456',
+    url: 'https://packages.example.test/123/', size: 1024, requiredDeviceCapabilities: ['arm64'], ageRatingRank: 0 });
+  assert.equal(ios.assets.icon.location, new URL(apps[0].icon, 'https://appfair.net/').href);
+  assert.equal(android.applicationId, 'example.project');
+  assert.equal(android.version, '1.0.0');
   responses.set(api + repo + '/commits/' + tag, { sha: 'e'.repeat(40) });
   await assert.rejects(refresh(directory), /no longer points at the reviewed commit/);
   assert.equal(await readFile(join(directory, 'catalog.json'), 'utf8'), before);
   assert.equal(await readFile(join(directory, 'api/v1/apps.json'), 'utf8'), feed);
-  assert.deepEqual((await readdir(directory)).sort(), ['api', 'catalog.json', 'media']);
+  assert.equal(await readFile(indexFile, 'utf8'), previousIndex);
+  assert.deepEqual((await readdir(directory)).sort(), ['api', 'appindex.v1.json', 'catalog.json', 'media']);
 
   responses.set(api + repo + '/commits/' + tag, { sha: reviewed });
   responses.set(raw + registry + '/' + previous + '/' + path, { ...manifest, screenshots: false, summary: 'Registry summary' });
+  // A withdrawn ADP disappears from the next index even while the reviewed release is still listed.
+  responses.set('https://api.appfair.cloud/v1/catalog', { apps: [] });
   responses.set(source + '/releases/download/' + tag + '/gallery.json', new Response(null, { status: 404 }));
   await refresh(directory);
   const optOut = await readFile(join(directory, 'catalog.json'), 'utf8');
   const [app] = JSON.parse(optOut).apps;
+  assert.equal(JSON.parse(await readFile(indexFile, 'utf8')).apps[0].platforms.ios.distribution, undefined);
   assert.deepEqual(app.screenshots, {});
   assert.equal(app.galleryEnabled, false);
   assert.equal(app.subtitle.en, 'Registry summary');

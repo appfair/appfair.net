@@ -13,7 +13,7 @@ import astro from '../astro.config.mjs';
 
 // Use the same storefront transforms as the pinned Day website generator.
 const generator = new URL('../scripts/generate-appindex.mjs', import.meta.resolve('daysite/config'));
-const { localizedText, storeListing } = await import(generator);
+const { generateAppIndex, localizedText, storeListing } = await import(generator);
 const exec = promisify(execFile);
 const registry = 'appfair/appfair-apps';
 const api = 'https://api.github.com/repos/';
@@ -118,7 +118,9 @@ export function marketplaceFor(repo, approved, catalog) {
     throw new Error(`Invalid marketplace record for ${repo}.`);
   }
   return { version: app.shortVersion, build: app.bundleVersion, bundleId: app.bundleId,
-    appleItemId: String(app.appleItemId), appleVersionId: String(app.appleVersionId), url: app.url };
+    appleItemId: String(app.appleItemId), appleVersionId: String(app.appleVersionId), url: app.url,
+    minimumSystemVersion: app.minimumSystemVersion, requiredDeviceCapabilities: app.requiredDeviceCapabilities,
+    size: app.size, ageRatingRank: app.ageRatingRank };
 }
 
 const phones = [
@@ -151,9 +153,13 @@ export function selectScreenshots(gallery) {
 async function optimized(bytes, name, width, media) {
   const { data, info } = await sharp(bytes).resize({ width, withoutEnlargement: true })
     .webp({ quality: 84, effort: 4 }).toBuffer({ resolveWithObject: true });
-  const filename = `${name}-${sha256(data).slice(0, 16)}.webp`;
+  const hash = sha256(data);
+  const filename = `${name}-${hash.slice(0, 16)}.webp`;
   await writeFile(join(media, filename), data);
-  return { url: `/media/${filename}`, width: info.width, height: info.height };
+  const preview = { url: `/media/${filename}`, width: info.width, height: info.height };
+  const resource = { location: new URL(preview.url, origin).href, width: info.width, height: info.height,
+    size: data.length, digest: `sha256:${hash}`, mimeType: 'image/webp' };
+  return { preview, resource };
 }
 
 async function icon(repo, commit, token, media) {
@@ -162,7 +168,7 @@ async function icon(repo, commit, token, media) {
     const res = await request(raw(repo, commit, `resource/icons/${file}`), { optional: true });
     if (!res) continue;
     const bytes = Buffer.from(await res.arrayBuffer());
-    return { url: (await optimized(bytes, `${token}-icon`, 256, media)).url, bytes };
+    return { ...await optimized(bytes, `${token}-icon`, 256, media), bytes };
   }
   throw new Error(`${repo}: missing Day app icon at ${commit}.`);
 }
@@ -293,13 +299,50 @@ async function screenshots(gallery, website, token, assets, stage) {
       }
       const bytes = await readFile(imagePath);
       if (sha256(bytes) !== photo.archived.sha256) throw new Error(`${token}: incorrect digest for ${path}.`);
-      const image = await optimized(bytes, `${token}-screen`, 540, join(stage, 'media'));
-      optimizedPhotos.set(photo.path, { ...image, title: photo.title ?? photo.shot });
+      optimizedPhotos.set(photo.path, await optimized(bytes, `${token}-screen`, 540, join(stage, 'media')));
     }
     await rm(directory, { recursive: true });
   }
-  return Object.fromEntries(Object.entries(selected).map(([locale, photos]) =>
-    [locale, photos.map((photo) => optimizedPhotos.get(photo.path))]));
+  const previews = {}, byTarget = {};
+  for (const [locale, photos] of Object.entries(selected)) {
+    previews[locale] = photos.map((p) => ({ ...optimizedPhotos.get(p.path).preview, title: p.title ?? p.shot }));
+    // Each locale's selected phone images come from one target.
+    (byTarget[photos[0].platform] ??= {})[locale] = photos.map((p) => optimizedPhotos.get(p.path).resource);
+  }
+  return { previews, byTarget };
+}
+
+// Generate the same platform identities, permissions and localized metadata as the app's Day
+// website, from the reviewed tag's storefront. The package actually offered by the marketplace
+// can be older than that tag and can have a different bundle identifier from the Day project.
+async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarget, stage) {
+  const dir = await mkdtemp(join(stage, 'appindex-'));
+  const file = join(dir, 'storefront.json');
+  await writeFile(file, JSON.stringify(storefront));
+  const { apps: [entry] } = await generateAppIndex(dir, dir, {
+    storefront: file, publicDir: dir, repo: `${app.token}/${app.token}`, tag: app.tag, quiet: true,
+  });
+  entry.title = app.title;
+  entry.subtitle = app.subtitle;
+  entry.source.release = app.release;
+  entry.links = { ...entry.links, website: { [app.defaultLocale]: app.website } };
+  if (entry.platforms.android && listings.google?.id) entry.platforms.android.applicationId = listings.google.id;
+  if (entry.platforms.ios && listings.apple?.id) entry.platforms.ios.bundleIdentifier = listings.apple.id;
+  if (app.marketplace) {
+    const ios = entry.platforms.ios ??= { platform: 'ios-uikit' };
+    const { version, build, bundleId, minimumSystemVersion, appleItemId, appleVersionId,
+      url, size, requiredDeviceCapabilities, ageRatingRank } = app.marketplace;
+    ios.version = version;
+    ios.buildNumber = build == null ? undefined : String(build);
+    ios.bundleIdentifier = bundleId;
+    if (minimumSystemVersion) ios.minimumSystemVersion = minimumSystemVersion;
+    ios.distribution = { adp: { appleItemId, appleVersionId, url, size: size > 0 ? size : undefined,
+      requiredDeviceCapabilities: requiredDeviceCapabilities ?? undefined, ageRatingRank: ageRatingRank ?? undefined } };
+  }
+  for (const platform of Object.values(entry.platforms)) {
+    platform.assets = { icon, screenshots: screenshotsByTarget[platform.platform] };
+  }
+  return entry;
 }
 
 async function buildApp(submission, record, approved, market, stage) {
@@ -330,13 +373,13 @@ async function buildApp(submission, record, approved, market, stage) {
   // Wait for every staged write before cleaning the temporary workspace on failure.
   const staged = await Promise.allSettled([
     verifiedStores(storefront.project.store, channels), icon(repo, commit, token, join(stage, 'media')),
-    gallery ? screenshots(gallery, website, token, assets, stage) : {},
+    gallery ? screenshots(gallery, website, token, assets, stage) : { previews: {}, byTarget: {} },
   ]);
   const failed = staged.find((entry) => entry.status === 'rejected');
   if (failed) throw failed.reason;
   const [listings, art, shots] = staged.map((entry) => entry.value);
   const stores = Object.fromEntries(Object.entries(listings).map(([key, { url }]) => [key, url]));
-  const siteLocales = site.locales ?? [...new Set([defaultLocale, ...storefront.locales, ...Object.keys(shots)])];
+  const siteLocales = site.locales ?? [...new Set([defaultLocale, ...storefront.locales, ...Object.keys(shots.previews)])];
   if (!Array.isArray(siteLocales) || !siteLocales.length || !siteLocales.every((code) => typeof code === 'string')) {
     throw new Error(`${token}: invalid website locale list.`);
   }
@@ -344,13 +387,14 @@ async function buildApp(submission, record, approved, market, stage) {
   const app = {
     token, title, subtitle, description, releaseNotes, defaultLocale, siteLocales, version, tag, commit,
     publishedAt: record.published, source, release, website, galleryEnabled: Boolean(gallery) && site['show-gallery'] !== false,
-    icon: art.url, stores, screenshots: shots,
+    icon: art.preview.url, stores, screenshots: shots.previews,
     ...(site['accent-color'] ? { accent: site['accent-color'] } : {}),
     marketplace: marketplaceFor(repo, approved, market),
   };
   // The client feed lists an app only while a store offers it.
   const live = Object.keys(stores).length > 0;
-  return { app, feed: live ? await feedApp(app, listings, art.bytes, join(stage, 'icons')) : null };
+  return { app, indexEntry: await appIndexEntry(app, storefront, listings, art.resource, shots.byTarget, stage),
+    feed: live ? await feedApp(app, listings, art.bytes, join(stage, 'icons')) : null };
 }
 
 export async function refresh(output = defaultOutput, announcementsFile = defaultAnnouncements) {
@@ -375,23 +419,25 @@ export async function refresh(output = defaultOutput, announcementsFile = defaul
     const media = join(stage, 'media'), icons = join(stage, 'icons');
     await mkdir(media);
     await mkdir(icons);
-    const apps = [], feeds = new Map();
+    const publishedApps = [];
     for (const { path } of paths) {
       const token = path.slice('apps/'.length, -'.yaml'.length);
       const record = published.apps[token];
       if (!record) continue;
       const submission = await publishedSubmission(path, token, registryCommit, record);
-      const { app, feed } = await buildApp(submission, record, approved, market, stage);
-      apps.push(app);
-      if (feed) feeds.set(token, feed);
+      publishedApps.push(await buildApp(submission, record, approved, market, stage));
     }
-    if (!apps.length) throw new Error('The registry has no published submissions.');
-    apps.sort((a, b) => a.token.localeCompare(b.token, 'en'));
+    if (!publishedApps.length) throw new Error('The registry has no published submissions.');
+    publishedApps.sort((a, b) => a.app.token.localeCompare(b.app.token, 'en'));
+    const apps = publishedApps.map(({ app }) => app);
     const generatedAt = new Date().toISOString();
+    const index = { $schema: 'https://appfair.org/schemas/appindex/v1.json', specVersion: '1.0',
+      generated: generatedAt, generator: 'appfair.net', apps: publishedApps.map(({ indexEntry }) => indexEntry) };
+    await writeFile(join(stage, 'appindex.v1.json'), JSON.stringify(index, null, 2) + '\n');
     const data = { registryCommit, generatedAt, apps };
     await writeFile(join(stage, 'catalog.json'), JSON.stringify(data, null, 2) + '\n');
     const feed = { schema: 1, generated: generatedAt.replace(/\.\d+Z$/, 'Z'),
-      apps: apps.flatMap(({ token }) => feeds.get(token) ?? []), announcements: notices };
+      apps: publishedApps.flatMap(({ feed }) => feed ?? []), announcements: notices };
     await writeFile(join(stage, 'apps.json'), JSON.stringify(feed, null, 2) + '\n');
     await mkdir(join(output, 'media'), { recursive: true });
     await mkdir(join(output, feedDirectory, 'icons'), { recursive: true });
@@ -400,6 +446,7 @@ export async function refresh(output = defaultOutput, announcementsFile = defaul
     for (const file of await readdir(media)) await rename(join(media, file), join(output, 'media', file));
     for (const file of await readdir(icons)) await rename(join(icons, file), join(output, feedDirectory, 'icons', file));
     await rename(join(stage, 'apps.json'), join(output, feedDirectory, 'apps.json'));
+    await rename(join(stage, 'appindex.v1.json'), join(output, 'appindex.v1.json'));
     await rename(join(stage, 'catalog.json'), join(output, 'catalog.json'));
     console.log(`Refreshed ${apps.length} apps from ${registry}@${registryCommit}.`);
     console.log(`The client feed lists ${feed.apps.length} app(s) and ${notices.length} announcement(s).`);

@@ -5,6 +5,7 @@ import { defineConfig } from 'astro/config';
 const root = (path) => fileURLToPath(new URL(path, import.meta.url));
 const publicDir = root('./.site-public/');
 const feedFile = 'api/v1/apps.json';
+const catalogs = ['catalog.json', 'appindex.v1.json', feedFile];
 process.env.DAYSITE_PUBLIC_DIR = root('./node_modules/daysite/public/');
 
 export default defineConfig({
@@ -16,14 +17,13 @@ export default defineConfig({
     hooks: {
       'astro:config:setup': ({ command, config }) => {
         if (command !== 'build' && command !== 'dev') return;
-        if (!['catalog.json', feedFile].every((file) => existsSync(root('./.catalog/' + file)))) {
+        if (!catalogs.every((file) => existsSync(root('./.catalog/' + file)))) {
           throw new Error('Run npm run aggregate to fetch the App Fair catalog.');
         }
         rmSync(publicDir, { recursive: true, force: true });
         mkdirSync(publicDir, { recursive: true });
         for (const [from, to] of [
-          ['.catalog/catalog.json', 'catalog.json'],
-          ['.catalog/' + feedFile, feedFile],
+          ...catalogs.map((file) => ['.catalog/' + file, file]),
           ['node_modules/daysite/public/badges', 'badges'],
           ['site/public/marketplace', 'marketplace'],
         ]) {
@@ -52,6 +52,9 @@ export default defineConfig({
       },
       // Installed apps keep opening the feed's page links. Stop the build when one has no page.
       'astro:build:done': ({ dir }) => {
+        if (!existsSync(new URL('appindex.v1.json', dir))) {
+          throw new Error('The built site is missing the App Index at /appindex.v1.json.');
+        }
         for (const { page } of JSON.parse(readFileSync(publicDir + feedFile, 'utf8')).apps) {
           if (!existsSync(new URL('.' + new URL(page).pathname + 'index.html', dir))) {
             throw new Error('The client feed links to a page the site does not render: ' + page);
