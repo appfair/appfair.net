@@ -10,6 +10,7 @@ import sharp from 'sharp';
 import { parse as parseToml } from 'smol-toml';
 import { parse as parseYaml } from 'yaml';
 import astro from '../astro.config.mjs';
+import { ApkFormatError, httpReader, inspectApk } from './apk.mjs';
 
 // Use the same storefront transforms as the pinned Day website generator.
 const generator = new URL('../scripts/generate-appindex.mjs', import.meta.resolve('daysite/config'));
@@ -22,7 +23,16 @@ const defaultAnnouncements = fileURLToPath(new URL('../announcements.yaml', impo
 // The client feed is read by installed apps, so its URLs carry the origin Astro publishes to.
 const origin = new URL(astro.site).origin;
 const feedDirectory = 'api/v1';
+// What a store built on the App Index calls this catalog.
+const catalog = { name: { en: 'App Fair' },
+  description: { en: 'Apps distributed through the App Fair, each built from its reviewed source by the App Fair Publisher.' },
+  homepage: `${origin}/` };
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+// The certificate the App Fair Publisher signs Android packages with (SHA-256). A release also
+// carries the maintainer's own build, signed with Day's shared development certificate, and
+// anyone with write access to the app's repository can attach a file. Only a package signed by
+// this certificate is offered for installation.
+export const publisherSigner = '082e7b25ea1120bfb1b5e72a15dd359a5300b7b7d44297271ee0c870285bff38';
 const raw = (repo, sha, path) => `https://raw.githubusercontent.com/${repo}/${sha}/${path}`;
 
 async function request(url, { optional = false } = {}) {
@@ -128,16 +138,17 @@ const phones = [
   ['android-material', 'phone', 'google-play-store'],
 ];
 
-export function selectScreenshots(gallery) {
+// Each phone target's listing images by locale, in the publisher's order.
+export function selectTargetScreenshots(gallery) {
   if (!Array.isArray(gallery.screenshots)) throw new Error('Invalid release gallery.');
-  const selected = {};
+  const targets = {};
   for (const [platform, device, store] of phones) {
     const layout = gallery.listings?.[platform];
     const website = layout?.website?.[device] ?? {};
     const storefront = layout?.stores?.[store]?.[device] ?? {};
     const photos = gallery.screenshots.filter((p) => p.platform === platform && p.device === device);
+    const selected = targets[platform] = {};
     for (const locale of new Set([...Object.keys(website), ...Object.keys(storefront)])) {
-      if (selected[locale]) continue;
       const captures = [];
       for (const { shot, theme } of website[locale] ?? storefront[locale]) {
         const photo = photos.find((p) => p.shot === shot && p.locale === locale && (p.theme ?? 'light') === (theme ?? 'light'));
@@ -146,6 +157,15 @@ export function selectScreenshots(gallery) {
       }
       if (captures.length) selected[locale] = captures;
     }
+  }
+  return targets;
+}
+
+// The directory shows one set per locale: the first phone target that has one.
+export function selectScreenshots(gallery) {
+  const targets = selectTargetScreenshots(gallery), selected = {};
+  for (const [platform] of phones) {
+    for (const [locale, captures] of Object.entries(targets[platform])) selected[locale] ??= captures;
   }
   return selected;
 }
@@ -268,8 +288,11 @@ async function screenshots(gallery, website, token, assets, stage) {
     throw new Error(`${token}: unexpected release gallery or canonical website.`);
   }
   const selected = selectScreenshots(gallery);
+  const targets = selectTargetScreenshots(gallery);
   const byArchive = new Map();
-  for (const photo of Object.values(selected).flat()) {
+  // The App Index gives each phone target its own images, so an Android store shows Android.
+  const wanted = new Set([selected, ...Object.values(targets)].flatMap((sets) => Object.values(sets).flat()));
+  for (const photo of wanted) {
     const prefix = `screenshots-${photo.platform}`;
     const archive = gallery.archive.parts.find((part) => part.file === `${prefix}-${photo.device}.tar.xz`)
       ?? gallery.archive.parts.find((part) => part.file === `${prefix}.tar.xz`);
@@ -306,16 +329,61 @@ async function screenshots(gallery, website, token, assets, stage) {
   const previews = {}, byTarget = {};
   for (const [locale, photos] of Object.entries(selected)) {
     previews[locale] = photos.map((p) => ({ ...optimizedPhotos.get(p.path).preview, title: p.title ?? p.shot }));
-    // Each locale's selected phone images come from one target.
-    (byTarget[photos[0].platform] ??= {})[locale] = photos.map((p) => optimizedPhotos.get(p.path).resource);
+  }
+  for (const [platform, sets] of Object.entries(targets)) {
+    for (const [locale, photos] of Object.entries(sets)) {
+      (byTarget[platform] ??= {})[locale] = photos.map((p) => optimizedPhotos.get(p.path).resource);
+    }
   }
   return { previews, byTarget };
+}
+
+async function ranged(url, init) {
+  return fetch(url, { ...init, headers: { ...init.headers, 'user-agent': 'App-Fair-directory' },
+    signal: AbortSignal.timeout(90_000) });
+}
+
+// The Android package the App Fair Publisher built from the reviewed commit, signed and attached
+// to the release. It is recognized by its signing certificate. A release file's name proves
+// nothing, since the app's maintainers can attach any file. Read with range requests, so no
+// package is downloaded.
+//
+// A release without one is ordinary and lists the app without an installable package. A package
+// that disagrees with the reviewed release is left out with a warning. A failed request stops
+// the refresh instead, so an outage cannot withdraw a package that stores already offer.
+async function androidPackage(token, repo, tag, android, listings, signer) {
+  const skip = (reason) => { console.warn(`::warning::${token} ${tag}: ${reason}; no Android package is listed.`); };
+  const release = await request(`${api}${repo}/releases/tags/${encodeURIComponent(tag)}`, { optional: true });
+  const assets = ((await release?.json())?.assets ?? []).filter((asset) => asset.name.endsWith('.apk'));
+  const signed = [];
+  for (const asset of assets) {
+    try {
+      const info = await inspectApk(await httpReader(asset.browser_download_url, ranged));
+      if (info.signer === signer) signed.push({ asset, info });
+    } catch (error) {
+      if (!(error instanceof ApkFormatError)) throw error;
+      console.warn(`${token} ${tag}: ${asset.name} is not a readable APK (${error.message})`);
+    }
+  }
+  if (!signed.length) return null;
+  if (signed.length > 1) return skip(`${signed.map(({ asset }) => asset.name).join(' and ')} are both signed by the Publisher`);
+  const [{ asset, info }] = signed;
+  if (asset.size !== info.size) throw new Error(`${token}: ${asset.name} changed while it was being read.`);
+  if (!/^sha256:[0-9a-f]{64}$/.test(asset.digest ?? '')) return skip(`GitHub reports no SHA-256 digest for ${asset.name}`);
+  if (listings.google?.id && listings.google.id !== info.package) {
+    return skip(`${asset.name} is ${info.package}, and Google Play lists ${listings.google.id}`);
+  }
+  if (info.versionName !== android.version || String(info.versionCode) !== android.buildNumber) {
+    return skip(`${asset.name} is version ${info.versionName} (${info.versionCode}), and the release is ` +
+      `${android.version} (${android.buildNumber})`);
+  }
+  return { ...info, url: asset.browser_download_url, digest: asset.digest };
 }
 
 // Generate the same platform identities, permissions and localized metadata as the app's Day
 // website, from the reviewed tag's storefront. The package actually offered by the marketplace
 // can be older than that tag and can have a different bundle identifier from the Day project.
-async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarget, stage) {
+async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarget, stage, signer) {
   const dir = await mkdtemp(join(stage, 'appindex-'));
   const file = join(dir, 'storefront.json');
   await writeFile(file, JSON.stringify(storefront));
@@ -325,6 +393,7 @@ async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarge
   entry.title = app.title;
   entry.subtitle = app.subtitle;
   entry.source.release = app.release;
+  if (app.license) entry.source.license = app.license;
   entry.links = { ...entry.links, website: { [app.defaultLocale]: app.website } };
   if (entry.platforms.android && listings.google?.id) entry.platforms.android.applicationId = listings.google.id;
   if (entry.platforms.ios && listings.apple?.id) entry.platforms.ios.bundleIdentifier = listings.apple.id;
@@ -339,21 +408,39 @@ async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarge
     ios.distribution = { adp: { appleItemId, appleVersionId, url, size: size > 0 ? size : undefined,
       requiredDeviceCapabilities: requiredDeviceCapabilities ?? undefined, ageRatingRank: ageRatingRank ?? undefined } };
   }
+  const android = entry.platforms.android;
+  const apk = android && await androidPackage(app.token, `${app.token}/${app.token}`, app.tag, android, listings, signer);
+  if (apk) {
+    // The package states what the installed app is. The storefront states what its source asks for.
+    android.applicationId = apk.package;
+    android.released = app.publishedAt;
+    android.permissions = apk.permissions.map((key) => android.permissions?.find((p) => p.key === key) ?? { key });
+    android.distribution = { apk: { url: apk.url, size: apk.size, digest: apk.digest, signer: `sha256:${apk.signer}`,
+      versionCode: apk.versionCode, minSdk: apk.minSdkVersion, targetSdk: apk.targetSdkVersion,
+      maxSdk: apk.maxSdkVersion, nativecode: apk.nativecode } };
+  }
   for (const platform of Object.values(entry.platforms)) {
     platform.assets = { icon, screenshots: screenshotsByTarget[platform.platform] };
   }
   return entry;
 }
 
-async function buildApp(submission, record, approved, market, stage) {
+// The license GitHub recognizes in the repository, as an SPDX identifier. It answers NOASSERTION
+// for a license file it cannot match to one, which says nothing an index should repeat.
+function detectedLicense(repository) {
+  const id = repository?.license?.spdx_id;
+  return typeof id === 'string' && id && id !== 'NOASSERTION' ? id : undefined;
+}
+
+async function buildApp(submission, record, approved, market, stage, signer) {
   const { token, commit, tag } = submission;
   const repo = `${token}/${token}`;
   const source = `https://github.com/${repo}`;
   if (record.repo !== source) throw new Error(`${token}: publication repository mismatch.`);
   const release = `${source}/releases/tag/${tag}`;
   const assets = `${source}/releases/download/${tag}/`;
-  const [ref, storefront, gallery, site] = await Promise.all([
-    json(`${api}${repo}/commits/${tag}`), json(assets + 'storefront.json'),
+  const [ref, hosted, storefront, gallery, site] = await Promise.all([
+    json(`${api}${repo}/commits/${tag}`), json(`${api}${repo}`), json(assets + 'storefront.json'),
     request(assets + 'gallery.json', { optional: submission.screenshots === false }).then((res) => res?.json()),
     request(raw(repo, commit, 'website/site.toml')).then(async (r) => parseToml(await r.text())),
   ]);
@@ -386,18 +473,19 @@ async function buildApp(submission, record, approved, market, stage) {
   console.log(`${token} ${tag}: ${siteLocales.length} locale(s), ${Object.keys(stores).join(', ') || 'no live store listings'}`);
   const app = {
     token, title, subtitle, description, releaseNotes, defaultLocale, siteLocales, version, tag, commit,
-    publishedAt: record.published, source, release, website, galleryEnabled: Boolean(gallery) && site['show-gallery'] !== false,
+    publishedAt: record.published, source, release, license: detectedLicense(hosted), website, galleryEnabled: Boolean(gallery) && site['show-gallery'] !== false,
     icon: art.preview.url, stores, screenshots: shots.previews,
     ...(site['accent-color'] ? { accent: site['accent-color'] } : {}),
     marketplace: marketplaceFor(repo, approved, market),
   };
   // The client feed lists an app only while a store offers it.
   const live = Object.keys(stores).length > 0;
-  return { app, indexEntry: await appIndexEntry(app, storefront, listings, art.resource, shots.byTarget, stage),
+  return { app, indexEntry: await appIndexEntry(app, storefront, listings, art.resource, shots.byTarget, stage, signer),
     feed: live ? await feedApp(app, listings, art.bytes, join(stage, 'icons')) : null };
 }
 
-export async function refresh(output = defaultOutput, announcementsFile = defaultAnnouncements) {
+export async function refresh(output = defaultOutput, announcementsFile = defaultAnnouncements,
+  { signer = publisherSigner } = {}) {
   // Reject an invalid announcement before any request is made.
   const notices = await announcements(announcementsFile);
   const head = await json(`${api}${registry}/git/ref/heads/main`);
@@ -425,14 +513,15 @@ export async function refresh(output = defaultOutput, announcementsFile = defaul
       const record = published.apps[token];
       if (!record) continue;
       const submission = await publishedSubmission(path, token, registryCommit, record);
-      publishedApps.push(await buildApp(submission, record, approved, market, stage));
+      publishedApps.push(await buildApp(submission, record, approved, market, stage, signer));
     }
     if (!publishedApps.length) throw new Error('The registry has no published submissions.');
     publishedApps.sort((a, b) => a.app.token.localeCompare(b.app.token, 'en'));
     const apps = publishedApps.map(({ app }) => app);
     const generatedAt = new Date().toISOString();
     const index = { $schema: 'https://appfair.org/schemas/appindex/v1.json', specVersion: '1.0',
-      generated: generatedAt, generator: 'appfair.net', apps: publishedApps.map(({ indexEntry }) => indexEntry) };
+      generated: generatedAt, generator: 'appfair.net', catalog,
+      apps: publishedApps.map(({ indexEntry }) => indexEntry) };
     await writeFile(join(stage, 'appindex.v1.json'), JSON.stringify(index, null, 2) + '\n');
     const data = { registryCommit, generatedAt, apps };
     await writeFile(join(stage, 'catalog.json'), JSON.stringify(data, null, 2) + '\n');

@@ -1,12 +1,17 @@
 name: Build and deploy the App Fair catalog
 
+# GitHub starts scheduled runs late and drops many of them, most of all at the top of the hour.
+# In early December 2026 the hourly schedule ran two or three times a day. The schedule is
+# therefore only a fallback, set off the hour. appfair.cloud's Worker watches the registry and
+# this site, and sends `catalog-published` when a publication is recorded and `catalog-stale`
+# when the deployed catalog has gone three hours without a refresh.
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '23,53 * * * *'
   push:
     branches: [main]
   repository_dispatch:
-    types: [catalog-published, marketplace-updated]
+    types: [catalog-published, catalog-stale, marketplace-updated]
   workflow_dispatch:
 
 permissions:
@@ -23,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.first-deployment.outputs.page_url || steps.second-deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -73,5 +78,15 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: dist
-      - id: deployment
+      # A deployment sometimes fails to find the artifact uploaded a moment earlier ("No artifacts
+      # named github-pages were found"). The build is complete by then, so wait and deploy once more
+      # before giving the refresh up.
+      - id: first-deployment
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - name: Wait before deploying again
+        if: steps.first-deployment.outcome == 'failure'
+        run: sleep 60
+      - id: second-deployment
+        if: steps.first-deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5
