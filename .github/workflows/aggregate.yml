@@ -3,8 +3,8 @@ name: Build and deploy the App Fair catalog
 # GitHub starts scheduled runs late and drops many of them, most of all at the top of the hour.
 # In early December 2026 the hourly schedule ran two or three times a day. The schedule is
 # therefore only a fallback, set off the hour. appfair.cloud's Worker watches the registry and
-# this site, and sends `catalog-published` when a publication is recorded and `catalog-stale`
-# when the deployed catalog has gone three hours without a refresh.
+# this site, and sends `catalog-published` when the registry records a release or a store taking
+# one, and `catalog-stale` when the deployed catalog has gone three hours without a refresh.
 on:
   schedule:
     - cron: '23,53 * * * *'
@@ -24,11 +24,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.first-deployment.outputs.page_url || steps.second-deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -78,9 +75,20 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: dist
-      # A deployment sometimes fails to find the artifact uploaded a moment earlier ("No artifacts
-      # named github-pages were found"). The build is complete by then, so wait and deploy once more
-      # before giving the refresh up.
+
+  # A job of its own, as in GitHub's Pages workflows. As the last steps of the build job, the
+  # deployment asked for the artifact in the same second its upload returned, and in about one run
+  # in ten the artifact was not listed yet: "No artifacts named github-pages were found". A job
+  # that starts after the build job has finished finds it there.
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.first-deployment.outputs.page_url || steps.second-deployment.outputs.page_url }}
+    steps:
+      # The catalog is built by now, so a deployment that still fails is tried once more before
+      # the refresh is given up.
       - id: first-deployment
         uses: actions/deploy-pages@v5
         continue-on-error: true

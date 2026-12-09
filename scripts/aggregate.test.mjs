@@ -277,6 +277,36 @@ test('the client feed lists each app with a live store listing under its verifie
   assert.equal(unidentified.icon, both.icon);
 });
 
+test('a version one store has taken is listed for that store alone', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'appfair-partial-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const output = join(directory, 'output');
+  const responses = publishedRegistry([{ token: 'Part-App', title: 'Part App', item: '104', bundle: 'example.Part-App', play: true,
+    storefront: { locales: ['en'], storefront: { metadata: { en: { name: 'Part App' } } } } }]);
+  // The registry records a version with the first channel that takes it, and which version each
+  // channel has. Here Google Play took v1.0.0 and the App Store has taken nothing yet.
+  const state = [...responses].find(([url]) => url.endsWith('/state/published.json'))[1];
+  const record = state.apps['Part-App'];
+  Object.assign(record, { channels: ['google-play-store'], tags: { 'google-play-store': 'v1.0.0' } });
+  mockFetch(t, responses);
+  const platforms = async () => {
+    await refresh(output, join(directory, 'absent.yaml'));
+    const catalog = JSON.parse(await readFile(join(output, 'catalog.json'), 'utf8'));
+    const { ios, android } = JSON.parse(await readFile(join(output, 'appindex.v1.json'), 'utf8')).apps[0].platforms;
+    return [catalog.apps[0].stores, ios.channels, android.channels];
+  };
+  const play = 'https://play.google.com/store/apps/details?id=example.part_app';
+  // The app's storefront declares an App Store listing, which the index does not repeat.
+  assert.deepEqual(await platforms(), [{ google: play }, undefined, { googleplaystore: { id: 'example.part_app', url: play } }]);
+
+  // Once the App Store has taken it too, both are listed.
+  Object.assign(record, { channels: ['apple-app-store', 'google-play-store'],
+    tags: { 'apple-app-store': 'v1.0.0', 'google-play-store': 'v1.0.0' } });
+  const apple = 'https://apps.apple.com/app/id104';
+  assert.deepEqual(await platforms(), [{ apple, google: play },
+    { appleappstore: { id: '104', url: apple } }, { googleplaystore: { id: 'example.part_app', url: play } }]);
+});
+
 test('announcements are validated before they reach the client feed', async (t) => {
   const notice = { id: 'notice-1', title: { en: 'Title', fr: 'Titre' }, body: { en: 'Body' } };
   const complete = { ...notice, url: 'https://example.test/news', platforms: ['ios', 'web'], from: '2026-12-01', until: '2026-12-31' };
@@ -361,6 +391,10 @@ test('lists a release’s Publisher-signed Android package and no other file', a
     return value instanceof Response ? value.clone() : new Response(typeof value === 'string' ? value : JSON.stringify(value));
   });
   const android = async () => JSON.parse(await readFile(join(output, 'appindex.v1.json'), 'utf8')).apps[0].platforms.android;
+  // What the refresh warns about is checked here instead of printed: in a workflow run, a line
+  // that starts `::warning::` would be attached to the job as if the catalog had a problem.
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const warned = () => warnings.mock.calls.map((call) => call.arguments.join(' '));
 
   // The maintainer's build has the same name pattern and a development certificate.
   const signed = packaged('1.0.0');
@@ -375,6 +409,32 @@ test('lists a release’s Publisher-signed Android package and no other file', a
   assert.equal(JSON.parse(await readFile(join(output, 'appindex.v1.json'), 'utf8')).apps[0].source.license, undefined);
   assert.equal(listed.released, '2026-01-01T00:00:00Z');
   assert.deepEqual(listed.permissions, [{ key: 'android.permission.INTERNET' }]);
+  assert.deepEqual(warned(), ['Pack-App v1.0.0: notes.apk is not a readable APK (Not a ZIP file: no end of central directory record.)']);
+
+  // The registry releases a version itself, before and apart from any store. A release that no
+  // store has taken is listed with its package, and no store is asked about it: a request to one
+  // would fail here.
+  const record = [...responses].find(([url]) => url.endsWith('/state/published.json'))[1].apps['Pack-App'];
+  const stores = [...responses].filter(([url]) => /^https:\/\/(itunes\.apple\.com|play\.google\.com)\//.test(url));
+  for (const [url] of stores) responses.delete(url);
+  for (const channels of [[], undefined]) {
+    Object.assign(record, { channels, tags: {} });
+    await refresh(output, absent, { signer });
+    const [released] = JSON.parse(await readFile(join(output, 'appindex.v1.json'), 'utf8')).apps;
+    assert.deepEqual(released.platforms.android.distribution, listed.distribution);
+    assert.equal(released.platforms.android.channels, undefined);
+    assert.equal(released.platforms.ios.channels, undefined);
+    assert.deepEqual(JSON.parse(await readFile(join(output, 'catalog.json'), 'utf8')).apps.map((app) => [app.token, app.version, app.stores]),
+      [['Pack-App', '1.0.0', {}]]);
+    // The client feed sends people to a store, so it leaves out an app no store offers.
+    assert.deepEqual(JSON.parse(await readFile(join(output, 'api/v1/apps.json'), 'utf8')).apps, []);
+  }
+  // Once the stores have taken it, their listings are back beside the same package.
+  for (const [url, response] of stores) responses.set(url, response);
+  Object.assign(record, { channels: ['apple-app-store', 'google-play-store'], tags: {} });
+  await refresh(output, absent, { signer });
+  assert.deepEqual(await android(), listed);
+  warnings.mock.resetCalls();
 
   // An outage stops the refresh and keeps the published index, package included.
   outage = true;
@@ -384,8 +444,11 @@ test('lists a release’s Publisher-signed Android package and no other file', a
 
   // A package for another version than the reviewed release is not offered.
   attach(['pack-app-appfair-android-material-unsigned.apk', packaged('1.0.1')]);
+  warnings.mock.resetCalls();
   await refresh(output, absent, { signer });
   assert.equal((await android()).distribution, undefined);
+  assert.deepEqual(warned(), ['::warning::Pack-App v1.0.0: pack-app-appfair-android-material-unsigned.apk is version 1.0.1 (7), '
+    + 'and the release is 1.0.0 (7); no Android package is listed.']);
 
   // Without the Publisher's certificate nothing in the release is installable.
   attach(['pack-app-appfair-android-material-unsigned.apk', signed]);

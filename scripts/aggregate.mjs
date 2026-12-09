@@ -1,5 +1,11 @@
 // Refresh the directory from a single revision of the App Fair submission registry.
 // The published ledger chooses the release; the matching submission pins its source commit.
+//
+// The registry records a version when it has released it: signed its packages and attached them
+// to the app's own release. No store has a say in that, so an app is listed at its released
+// version whether or not a store has taken it, with the Android package the release carries. The
+// record also names the stores that have taken a version, and a store's listing is shown only
+// for those.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -348,9 +354,10 @@ async function ranged(url, init) {
 // nothing, since the app's maintainers can attach any file. Read with range requests, so no
 // package is downloaded.
 //
-// A release without one is ordinary and lists the app without an installable package. A package
-// that disagrees with the reviewed release is left out with a warning. A failed request stops
-// the refresh instead, so an outage cannot withdraw a package that stores already offer.
+// A release without one lists the app without an installable package: the app has not let the
+// Publisher write to its releases. A package that disagrees with the reviewed release is left
+// out with a warning. A failed request stops the refresh instead, so an outage cannot withdraw a
+// package that is already offered.
 async function androidPackage(token, repo, tag, android, listings, signer) {
   const skip = (reason) => { console.warn(`::warning::${token} ${tag}: ${reason}; no Android package is listed.`); };
   const release = await request(`${api}${repo}/releases/tags/${encodeURIComponent(tag)}`, { optional: true });
@@ -397,6 +404,16 @@ async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarge
   entry.links = { ...entry.links, website: { [app.defaultLocale]: app.website } };
   if (entry.platforms.android && listings.google?.id) entry.platforms.android.applicationId = listings.google.id;
   if (entry.platforms.ios && listings.apple?.id) entry.platforms.ios.bundleIdentifier = listings.apple.id;
+  // The storefront names the store listings the app's maintainer declares. The index keeps one
+  // only where the registry records a publication to that store and the store serves the listing,
+  // as the directory does: a version is released before any store has it, and can be out in one
+  // store while another has yet to take it.
+  for (const [platform, channel, store] of [['ios', 'appleappstore', 'apple'], ['android', 'googleplaystore', 'google']]) {
+    const declared = entry.platforms[platform]?.channels;
+    if (!declared?.[channel] || listings[store]) continue;
+    delete declared[channel];
+    if (!Object.keys(declared).length) delete entry.platforms[platform].channels;
+  }
   if (app.marketplace) {
     const ios = entry.platforms.ios ??= { platform: 'ios-uikit' };
     const { version, build, bundleId, minimumSystemVersion, appleItemId, appleVersionId,
@@ -456,7 +473,9 @@ async function buildApp(submission, record, approved, market, stage, signer) {
   const base = new URL(site.host);
   if (base.protocol !== 'https:') throw new Error(`${token}: website host must be HTTPS.`);
   const website = base.href.replace(/\/?$/, '/');
-  const channels = new Set(Object.values(submission.distribution).flat().filter((id) => record.channels.includes(id)));
+  // The stores the registry has published this app to. None, for a release no store has taken.
+  const taken = record.channels ?? [];
+  const channels = new Set(Object.values(submission.distribution).flat().filter((id) => taken.includes(id)));
   // Wait for every staged write before cleaning the temporary workspace on failure.
   const staged = await Promise.allSettled([
     verifiedStores(storefront.project.store, channels), icon(repo, commit, token, join(stage, 'media')),
