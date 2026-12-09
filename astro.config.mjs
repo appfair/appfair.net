@@ -40,6 +40,18 @@ export default defineConfig({
             cpSync(root('.catalog' + path), publicDir + path.slice(1));
           }
         }
+        // The App Index names images of its own, by absolute URL: each platform's screenshots,
+        // which no page here shows. Clients and the F-Droid repository derived from the App
+        // Index fetch them from this site, so ship every one it names.
+        const site = new URL(config.site).origin;
+        const locations = (value) => !value || typeof value !== 'object' ? []
+          : [...(typeof value.location === 'string' ? [value.location] : []), ...Object.values(value).flatMap(locations)];
+        for (const location of new Set(locations(JSON.parse(readFileSync(publicDir + 'appindex.v1.json', 'utf8'))))) {
+          const { origin, pathname } = new URL(location);
+          if (origin !== site || !pathname.startsWith('/media/')) continue;
+          if (!/^\/media\/[\w-]+\.webp$/.test(pathname)) throw new Error('Invalid App Index media path: ' + location);
+          cpSync(root('.catalog' + pathname), publicDir + pathname.slice(1));
+        }
         // The client feed names its icons by absolute URL. Ship the ones this snapshot lists.
         mkdirSync(publicDir + 'api/v1/icons', { recursive: true });
         for (const { icon } of JSON.parse(readFileSync(publicDir + feedFile, 'utf8')).apps) {
