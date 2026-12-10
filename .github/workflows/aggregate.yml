@@ -2,9 +2,11 @@ name: Build and deploy the App Fair catalog
 
 # GitHub starts scheduled runs late and drops many of them, most of all at the top of the hour.
 # In early December 2026 the hourly schedule ran two or three times a day. The schedule is
-# therefore only a fallback, set off the hour. appfair.cloud's Worker watches the registry and
-# this site, and sends `catalog-published` when the registry records a release or a store taking
-# one, and `catalog-stale` when the deployed catalog has gone three hours without a refresh.
+# therefore only a fallback, set off the hour. appfair.cloud's Worker sends `catalog-published`
+# when the registry records a release or a store taking one: the registry tells it so at once,
+# and it also looks for itself every five minutes. It sends `catalog-stale` when the deployed
+# catalog has gone three hours without a refresh. The deploy job below tells the Worker in turn
+# that a catalog is deployed, so its F-Droid repository is derived from it straight away.
 on:
   schedule:
     - cron: '23,53 * * * *'
@@ -26,6 +28,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      generated: ${{ steps.built.outputs.generated }}
+      # What the `check` job fails the run on, once the catalog is deployed.
+      problems: ${{ steps.catalog.outputs.problems }}
+      kept-repository: ${{ steps.kept.outcome }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -34,7 +41,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      # An app that cannot be refreshed keeps its last listing, and the others are refreshed
+      # (scripts/aggregate.mjs). The step fails only when nothing could be.
       - name: Build the release catalog
+        id: catalog
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npm run build
@@ -45,9 +55,14 @@ jobs:
         # {index-v2.json,entry.json}; served at https://appfair.net/repo/
         # after deploy. APKs are not mirrored — clients fetch them from the
         # official f-droid.org mirror pool listed in the index.
+        id: mirror
+        continue-on-error: true
         run: node scripts/fdroid-mirror.mjs
 
       - name: Sign F-Droid repo index
+        id: sign
+        if: steps.mirror.outcome == 'success'
+        continue-on-error: true
         # Packages entry.json into entry.jar and signs it with the repo key
         # (v1 JAR signature, as F-Droid clients require). The PKCS12 keystore
         # lives in the FDROID_KEYSTORE_P12_B64 secret (base64); see
@@ -68,8 +83,36 @@ jobs:
             scripts/fdroid-sign.sh site/public/repo
           rm -f "$RUNNER_TEMP/fdroid-keystore.p12"
 
+      # The curated repository has nothing to do with the catalog beyond sharing this site. With
+      # f-droid.org unreachable, or a signing that failed, the catalog is still deployed, and
+      # with it the repository the site serves now: the released App Fair app reads it, so it
+      # must not go missing or change key. The three files belong to one deployment, and are
+      # checked against each other before they are deployed again.
+      - name: Keep the published curated repository instead
+        id: kept
+        if: steps.mirror.outcome != 'success' || steps.sign.outcome != 'success'
+        run: |
+          set -euo pipefail
+          rm -rf site/public/repo
+          mkdir -p site/public/repo
+          cd site/public/repo
+          for file in index-v2.json entry.json entry.jar; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 300 \
+              --output "$file" "https://appfair.net/repo/$file?kept=$GITHUB_RUN_ID"
+          done
+          if [ "$(jq -r .index.sha256 entry.json)" != "$(sha256sum index-v2.json | cut -d' ' -f1)" ] \
+              || ! unzip -p entry.jar entry.json | cmp -s - entry.json; then
+            echo "::error::The curated F-Droid repository the site serves does not agree with itself, so there is nothing to deploy in its place."
+            exit 1
+          fi
+          echo "::error::The curated F-Droid repository could not be derived or signed (see the steps above), so the one the site already serves is deployed again."
+
       - name: Include the independent curated package repository
         run: cp -R site/public/repo dist/repo
+
+      - name: Note the App Index that was built
+        id: built
+        run: echo "generated=$(jq -r .generated dist/appindex.v1.json)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
@@ -98,3 +141,58 @@ jobs:
       - id: second-deployment
         if: steps.first-deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5
+
+      # The F-Droid repository at appfair.cloud is derived from the App Index that was just
+      # deployed. Its Worker reads the App Index every five minutes, behind this site's
+      # ten-minute cache. Told now, with this job's OIDC token, it reads the deployment itself;
+      # it answers 409 while the site still serves the document before, and is asked again.
+      # Nothing waits on this step: a message that does not arrive costs those minutes.
+      - name: Tell the F-Droid repository
+        if: needs.build.outputs.generated != ''
+        continue-on-error: true
+        env:
+          GENERATED: ${{ needs.build.outputs.generated }}
+          SERVICE: https://api.appfair.cloud
+        run: |
+          set -euo pipefail
+          later() {
+            echo "::warning::The F-Droid repository at appfair.cloud was not told about this deployment ($1). It reads the App Index every five minutes, so it follows within about a quarter of an hour."
+            exit 0
+          }
+          token=$(curl --fail --silent --show-error --max-time 30 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$SERVICE" | jq -r '.value // empty') || token=
+          [ -n "$token" ] || later "this job could not get an OIDC token"
+          for attempt in 1 2 3 4 5 6; do
+            status=$(curl --silent --show-error --max-time 60 --output answer.json --write-out '%{http_code}' \
+              -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+              --data "{\"generated\":\"$GENERATED\"}" "$SERVICE/v1/deployed") || status=000
+            echo "attempt $attempt: $status $(head -c 300 answer.json 2> /dev/null || true)"
+            case "$status" in
+              200) exit 0 ;;
+              # The site's cache, or the Worker, has not caught up.
+              409 | 5?? | 000) sleep 15 ;;
+              *) later "it answered $status" ;;
+            esac
+          done
+          later "it could not read the App Index generated $GENERATED"
+
+  # Everything that could be refreshed is deployed by now, and what could not be is as it was.
+  # This job is what makes such a run fail, so that someone looks: the build job's annotations
+  # and summary name each app that was kept and say why.
+  check:
+    needs: [build, deploy]
+    if: needs.build.outputs.problems != '0' || needs.build.outputs.kept-repository == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PROBLEMS: ${{ needs.build.outputs.problems }}
+          KEPT: ${{ needs.build.outputs.kept-repository }}
+        run: |
+          if [ "$PROBLEMS" != 0 ]; then
+            echo "::error::The catalog is deployed, and ${PROBLEMS:-an unknown number of} app(s) in it could not be refreshed and are listed as they were. The build job says which and why."
+          fi
+          if [ "$KEPT" = success ]; then
+            echo "::error::The catalog is deployed with the curated F-Droid repository it already had, which could not be derived or signed again."
+          fi
+          exit 1

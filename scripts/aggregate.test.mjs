@@ -137,7 +137,7 @@ test('indexes only reviewed, published apps and preserves the snapshot when a ta
   assert.equal(android.released, undefined);
   assert.deepEqual(index.catalog, { name: { en: 'App Fair' }, description: index.catalog.description, homepage: 'https://appfair.net/' });
   responses.set(api + repo + '/commits/' + tag, { sha: 'e'.repeat(40) });
-  await assert.rejects(refresh(directory), /no longer points at the reviewed commit/);
+  await assert.rejects(refresh(directory, undefined, { pause: 0 }), /no longer points at the reviewed commit/);
   assert.equal(await readFile(join(directory, 'catalog.json'), 'utf8'), before);
   assert.equal(await readFile(join(directory, 'api/v1/apps.json'), 'utf8'), feed);
   assert.equal(await readFile(indexFile, 'utf8'), previousIndex);
@@ -156,7 +156,12 @@ test('indexes only reviewed, published apps and preserves the snapshot when a ta
   assert.equal(app.galleryEnabled, false);
   assert.equal(app.subtitle.en, 'Registry summary');
   responses.set(source + '/releases/download/' + tag + '/gallery.json', new Response(null, { status: 503 }));
-  await assert.rejects(refresh(directory), /HTTP 503/);
+  await assert.rejects(refresh(directory, undefined, { pause: 0 }), /HTTP 503/);
+  assert.equal(await readFile(join(directory, 'catalog.json'), 'utf8'), optOut);
+  // The marketplace distributes this app, so without it the app cannot be refreshed either.
+  responses.set(source + '/releases/download/' + tag + '/gallery.json', new Response(null, { status: 404 }));
+  responses.set('https://api.appfair.cloud/v1/catalog', new Response('unavailable', { status: 503 }));
+  await assert.rejects(refresh(directory, undefined, { pause: 0 }), /No app could be refreshed.*marketplace that distributes it could not be read/);
   assert.equal(await readFile(join(directory, 'catalog.json'), 'utf8'), optOut);
 });
 
@@ -307,6 +312,140 @@ test('a version one store has taken is listed for that store alone', async (t) =
     { appleappstore: { id: '104', url: apple } }, { googleplaystore: { id: 'example.part_app', url: play } }]);
 });
 
+// Two apps of a registry, and what a test needs to break one of them and read the result.
+function twoApps() {
+  const storefront = (name) => ({ locales: ['en'], storefront: { metadata: { en: { name } } } });
+  const responses = publishedRegistry([
+    { token: 'Fine-App', title: 'Fine App', item: '301', bundle: 'example.Fine-App', play: true, storefront: storefront('Fine App') },
+    { token: 'Lost-App', title: 'Lost App', item: '302', bundle: 'example.Lost-App', play: true, storefront: storefront('Lost App') },
+  ]);
+  const find = (ending) => [...responses.keys()].find((url) => url.endsWith(ending));
+  const listing = async (output) => Object.fromEntries(await Promise.all(
+    ['catalog.json', 'appindex.v1.json', 'api/v1/apps.json'].map(async (file) => [file, JSON.parse(await readFile(join(output, file), 'utf8'))])));
+  const of = (listed, token) => [listed['catalog.json'].apps.find((app) => app.token === token),
+    listed['appindex.v1.json'].apps.find((app) => app.name === token), listed['api/v1/apps.json'].apps.find((app) => app.token === token)];
+  return { responses, find, listing, of, tag: find('/repos/Lost-App/Lost-App/commits/v1.0.0'),
+    storefront: (token) => find('/' + token + '/' + token + '/releases/download/v1.0.0/storefront.json') };
+}
+
+test('an app that cannot be refreshed keeps its last listing and holds back no other', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'appfair-isolation-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const output = join(directory, 'output'), absent = join(directory, 'absent.yaml');
+  const { responses, find, listing, of, tag, storefront } = twoApps();
+  const fetched = mockFetch(t, responses);
+  const warnings = t.mock.method(console, 'warn', () => {});
+  assert.deepEqual(await refresh(output, absent, { pause: 0 }), { problems: [] });
+  const before = await listing(output);
+
+  // One app's tag is moved off the reviewed commit, and the other app publishes a new name.
+  responses.set(tag, { sha: 'e'.repeat(40) });
+  const renamed = structuredClone(responses.get(storefront('Fine-App')));
+  renamed.storefront.metadata.en.name = 'Finer App';
+  responses.set(storefront('Fine-App'), renamed);
+  fetched.mock.resetCalls();
+  const { problems } = await refresh(output, absent, { pause: 0 });
+  assert.deepEqual(problems, ['Lost-App v1.0.0 could not be refreshed: Lost-App: v1.0.0 no longer points at the reviewed commit. '
+    + 'The catalog keeps it as it was last listed, at v1.0.0.']);
+  // It was tried twice before it was given up.
+  assert.equal(fetched.mock.calls.filter((call) => call.arguments[0] === tag).length, 2);
+  assert.ok(warnings.mock.calls.some((call) => /Trying once more/.test(call.arguments[0])));
+  const after = await listing(output);
+  assert.deepEqual(of(after, 'Lost-App'), of(before, 'Lost-App'));
+  assert.equal(of(after, 'Fine-App')[0].title.en, 'Finer App');
+  assert.equal(of(after, 'Fine-App')[1].title.en, 'Finer App');
+  assert.equal(of(after, 'Fine-App')[2].name.en, 'Finer App');
+  assert.ok(Date.parse(after['appindex.v1.json'].generated) > Date.parse(before['appindex.v1.json'].generated));
+  assert.deepEqual(after['catalog.json'].apps.map((app) => app.token), ['Fine-App', 'Lost-App']);
+
+  // An app that was never listed has nothing to keep, so it is left out until its release is right.
+  const state = responses.get(find('/state/published.json'));
+  state.apps['New-App'] = { ...state.apps['Fine-App'], repo: 'https://github.com/New-App/New-App' };
+  const tree = responses.get(find('?recursive=1'));
+  tree.tree.push({ type: 'blob', path: 'apps/New-App.yaml' });
+  responses.set(find('/apps/Fine-App.yaml').replace('Fine-App', 'New-App'), new Response('unavailable', { status: 503 }));
+  responses.set(tag, { sha: 'b'.repeat(40) });
+  const withNew = await refresh(output, absent, { pause: 0 });
+  assert.equal(withNew.problems.length, 1);
+  assert.match(withNew.problems[0], /^New-App v1\.0\.0 could not be refreshed: HTTP 503 fetching .*apps\/New-App\.yaml It was not listed before, so it is left out\.$/);
+  assert.deepEqual((await listing(output))['catalog.json'].apps.map((app) => app.token), ['Fine-App', 'Lost-App']);
+
+  // With no app refreshed there is nothing to deploy, and what is there stays.
+  const kept = await readFile(join(output, 'appindex.v1.json'), 'utf8');
+  for (const token of ['Fine-App', 'Lost-App']) responses.set(tag.replace('Lost-App/Lost-App', token + '/' + token), { sha: 'e'.repeat(40) });
+  await assert.rejects(refresh(output, absent, { pause: 0 }), /No app could be refreshed\. Fine-App v1\.0\.0 could not be refreshed/);
+  assert.equal(await readFile(join(output, 'appindex.v1.json'), 'utf8'), kept);
+});
+
+test('a build that starts from nothing keeps an app as the site serves it', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'appfair-carried-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const deployed = join(directory, 'deployed'), output = join(directory, 'output'), absent = join(directory, 'absent.yaml');
+  const { responses, listing, of, tag } = twoApps();
+  mockFetch(t, responses);
+  t.mock.method(console, 'warn', () => {});
+  await refresh(deployed, absent, { pause: 0 });
+  const before = await listing(deployed);
+
+  // The site serves what the last run deployed. This run's directory is new, as a workflow's is.
+  const site = 'https://appfair.net/';
+  const [app, entry, feed] = of(before, 'Lost-App');
+  const named = [app.icon.slice(1), new URL(entry.platforms.android.assets.icon.location).pathname.slice(1), new URL(feed.icon).pathname.slice(1)];
+  assert.match(named[0], /^media\/Lost-App-icon-[0-9a-f]{16}\.webp$/);
+  assert.match(named[2], /^api\/v1\/icons\/Lost-App-[0-9a-f]{16}\.png$/);
+  for (const file of ['catalog.json', 'appindex.v1.json', 'api/v1/apps.json', ...named]) {
+    responses.set(site + file, new Response(await readFile(join(deployed, file))));
+  }
+  responses.set(tag, new Response('unavailable', { status: 503 }));
+  const { problems } = await refresh(output, absent, { pause: 0 });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /^Lost-App v1\.0\.0 could not be refreshed: HTTP 503 .* The catalog keeps it as it was last listed, at v1\.0\.0\.$/);
+  const after = await listing(output);
+  assert.deepEqual(of(after, 'Lost-App'), of(before, 'Lost-App'));
+  // The images its entries name come with it, so the site still has them after this deployment.
+  for (const file of new Set(named)) assert.deepEqual(await readFile(join(output, file)), await readFile(join(deployed, file)));
+  assert.deepEqual(after['catalog.json'].apps.map((app) => app.token), ['Fine-App', 'Lost-App']);
+
+  // If the site cannot be read either, nothing says what the app was, and nothing is deployed.
+  const fresh = join(directory, 'fresh');
+  responses.set(site + 'catalog.json', new Response('unavailable', { status: 503 }));
+  await assert.rejects(refresh(fresh, absent, { pause: 0 }), /HTTP 503 fetching https:\/\/appfair\.net\/catalog\.json/);
+  assert.deepEqual((await readdir(fresh)).sort(), []);
+});
+
+test('an unreachable marketplace holds back the apps it distributes and no others', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'appfair-marketplace-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const output = join(directory, 'output'), absent = join(directory, 'absent.yaml');
+  const { responses, find, listing, of, storefront } = twoApps();
+  const marketplace = 'https://api.appfair.cloud/v1/catalog';
+  responses.set(find('/marketplace.yaml'), { apps: { '302': { repository: 'Lost-App/Lost-App', 'bundle-id': 'example.Lost-App' } } });
+  responses.set(marketplace, { apps: [{ repo: 'Lost-App/Lost-App', bundleId: 'example.Lost-App', appleItemId: '302',
+    appleVersionId: '900', url: 'https://packages.example.test/302/', shortVersion: '1.0.0', bundleVersion: '7' }] });
+  const fetched = mockFetch(t, responses);
+  const warnings = t.mock.method(console, 'warn', () => {});
+  assert.deepEqual(await refresh(output, absent, { pause: 0 }), { problems: [] });
+  const before = await listing(output);
+  assert.equal(of(before, 'Lost-App')[1].platforms.ios.distribution.adp.appleVersionId, '900');
+
+  for (const answer of [new Response('unavailable', { status: 503 }), { error: 'starting' }]) {
+    responses.set(marketplace, answer);
+    const renamed = structuredClone(responses.get(storefront('Fine-App')));
+    renamed.storefront.metadata.en.name += '!';
+    responses.set(storefront('Fine-App'), renamed);
+    fetched.mock.resetCalls();
+    const { problems } = await refresh(output, absent, { pause: 0 });
+    assert.deepEqual(problems, ['Lost-App v1.0.0 could not be refreshed: The marketplace that distributes it could not be read. '
+      + 'The catalog keeps it as it was last listed, at v1.0.0.']);
+    // Its marketplace package stays on offer, and nothing of the app is asked for meanwhile.
+    const after = await listing(output);
+    assert.deepEqual(of(after, 'Lost-App'), of(before, 'Lost-App'));
+    assert.equal(fetched.mock.calls.filter((call) => String(call.arguments[0]).includes('Lost-App/Lost-App')).length, 0);
+    assert.equal(of(after, 'Fine-App')[0].title.en, renamed.storefront.metadata.en.name);
+  }
+  assert.ok(warnings.mock.calls.some((call) => /The marketplace catalog could not be read: HTTP 503/.test(call.arguments[0])));
+});
+
 test('announcements are validated before they reach the client feed', async (t) => {
   const notice = { id: 'notice-1', title: { en: 'Title', fr: 'Titre' }, body: { en: 'Body' } };
   const complete = { ...notice, url: 'https://example.test/news', platforms: ['ios', 'web'], from: '2026-12-01', until: '2026-12-31' };
@@ -384,7 +523,7 @@ test('lists a release’s Publisher-signed Android package and no other file', a
   };
   let outage = false;
   const serve = rangeServer(files);
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
+  const fetched = t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (files.has(url)) return outage ? new Response('unavailable', { status: 503 }) : serve(url, init);
     assert.ok(responses.has(url), 'Unexpected request: ' + url);
     const value = responses.get(url);
@@ -411,10 +550,48 @@ test('lists a release’s Publisher-signed Android package and no other file', a
   assert.deepEqual(listed.permissions, [{ key: 'android.permission.INTERNET' }]);
   assert.deepEqual(warned(), ['Pack-App v1.0.0: notes.apk is not a readable APK (Not a ZIP file: no end of central directory record.)']);
 
+  // The registry notes what it attached, and then that asset is the only one read.
+  const record = [...responses].find(([url]) => url.endsWith('/state/published.json'))[1].apps['Pack-App'];
+  const read = () => [...new Set(fetched.mock.calls.map((call) => String(call.arguments[0])).filter((url) => url.startsWith(downloads) && url.endsWith('.apk')))];
+  const noted = { asset: 'pack-app-appfair-android-material-unsigned.apk', sha256: digest(signed), size: signed.length, versionCode: 7 };
+  const recorded = async (packages) => {
+    if (packages === undefined) delete record.packages; else record.packages = packages;
+    fetched.mock.resetCalls();
+    warnings.mock.resetCalls();
+    await refresh(output, absent, { signer, pause: 0 });
+    return (await android()).distribution;
+  };
+  assert.deepEqual(await recorded({ 'android-material': noted }), listed.distribution);
+  assert.deepEqual(read(), [downloads + noted.asset]);
+  assert.deepEqual(warned(), []);
+  // A version the registry released with nothing attached has nothing to look for.
+  assert.equal(await recorded({}), undefined);
+  assert.equal(fetched.mock.calls.filter((call) => call.arguments[0] === release).length, 0);
+  assert.deepEqual(warned(), []);
+  // The file on record is gone from the release, or was never the Publisher's.
+  assert.equal(await recorded({ 'android-material': { ...noted, asset: 'pack-app-renamed.apk' } }), undefined);
+  assert.deepEqual(warned(), ['::warning::Pack-App v1.0.0: the release does not carry pack-app-renamed.apk, which the registry attached; no Android package is listed.']);
+  assert.deepEqual(read(), []);
+  assert.equal(await recorded({ 'android-material': { ...noted, asset: 'pack-app-android-material.apk' } }), undefined);
+  assert.deepEqual(warned(), ['::warning::Pack-App v1.0.0: pack-app-android-material.apk is not signed by the Publisher; no Android package is listed.']);
+  // The Publisher signed the version again and the record has not caught up: the file is the
+  // Publisher's, so it stays on offer, and the difference is said.
+  assert.deepEqual(await recorded({ 'android-material': { ...noted, sha256: 'ab'.repeat(32) } }), listed.distribution);
+  assert.equal(warned().length, 1);
+  assert.match(warned()[0], /^::warning::Pack-App v1\.0\.0: pack-app-appfair-android-material-unsigned\.apk is signed by the Publisher and is not the file on record/);
+  // A record that cannot be read as one is the app's failure, and its listing stays as it was.
+  for (const packages of [null, [], { 'android-material': { ...noted, sha256: 'short' } }, { 'android-material': { ...noted, size: 0 } }]) {
+    record.packages = packages;
+    await assert.rejects(refresh(output, absent, { signer, pause: 0 }), /Pack-App: invalid package record\./);
+  }
+  assert.deepEqual((await android()).distribution, listed.distribution);
+  assert.deepEqual(await recorded(undefined), listed.distribution);
+  assert.equal(read().length, 3);
+  warnings.mock.resetCalls();
+
   // The registry releases a version itself, before and apart from any store. A release that no
   // store has taken is listed with its package, and no store is asked about it: a request to one
   // would fail here.
-  const record = [...responses].find(([url]) => url.endsWith('/state/published.json'))[1].apps['Pack-App'];
   const stores = [...responses].filter(([url]) => /^https:\/\/(itunes\.apple\.com|play\.google\.com)\//.test(url));
   for (const [url] of stores) responses.delete(url);
   for (const channels of [[], undefined]) {
@@ -436,9 +613,9 @@ test('lists a release’s Publisher-signed Android package and no other file', a
   assert.deepEqual(await android(), listed);
   warnings.mock.resetCalls();
 
-  // An outage stops the refresh and keeps the published index, package included.
+  // An outage fails the app's refresh and keeps the published index, package included.
   outage = true;
-  await assert.rejects(refresh(output, absent, { signer }), /expected a partial response/);
+  await assert.rejects(refresh(output, absent, { signer, pause: 0 }), /expected a partial response/);
   assert.deepEqual(await android(), listed);
   outage = false;
 

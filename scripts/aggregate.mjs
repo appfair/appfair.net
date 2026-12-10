@@ -6,9 +6,14 @@
 // version whether or not a store has taken it, with the Android package the release carries. The
 // record also names the stores that have taken a version, and a store's listing is shown only
 // for those.
+//
+// Each app is refreshed on its own. One that cannot be, because its release is malformed or a
+// request for it failed, keeps the entries the last refresh gave it, and the others are refreshed
+// as usual. The refresh then reports what it kept, so the catalog is deployed and the run that
+// built it still fails.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -344,6 +349,19 @@ async function screenshots(gallery, website, token, assets, stage) {
   return { previews, byTarget };
 }
 
+// The Android package a record says the registry attached. Undefined both for a record that
+// notes no packages at all and for one whose `packages` names no Android package.
+function recordedPackage(token, packages) {
+  if (packages === undefined) return undefined;
+  const named = packages?.['android-material'];
+  if (!packages || typeof packages !== 'object' || Array.isArray(packages) || (named !== undefined &&
+      (typeof named?.asset !== 'string' || !named.asset.endsWith('.apk') || !/^[0-9a-f]{64}$/.test(named.sha256) ||
+       !Number.isSafeInteger(named.size) || named.size <= 0))) {
+    throw new Error(`${token}: invalid package record.`);
+  }
+  return named;
+}
+
 async function ranged(url, init) {
   return fetch(url, { ...init, headers: { ...init.headers, 'user-agent': 'App-Fair-directory' },
     signal: AbortSignal.timeout(90_000) });
@@ -356,12 +374,23 @@ async function ranged(url, init) {
 //
 // A release without one lists the app without an installable package: the app has not let the
 // Publisher write to its releases. A package that disagrees with the reviewed release is left
-// out with a warning. A failed request stops the refresh instead, so an outage cannot withdraw a
-// package that is already offered.
-async function androidPackage(token, repo, tag, android, listings, signer) {
+// out with a warning. A failed request fails the app's refresh instead, and the app keeps the
+// entry it had, so an outage cannot withdraw a package that is already offered.
+//
+// The registry notes what it attached in the record's `packages` (`recorded`). The asset it
+// names is then the only one read, and a record that names none says there is nothing to look
+// for. The certificate is still what makes a package trusted: a file under that name which the
+// Publisher did not sign is not listed, and one it did sign is listed even when it is not the
+// file on record, as between a second release of a version and the record of it. A record from
+// before packages were noted has no `packages`, and every .apk of the release is read.
+async function androidPackage(token, repo, tag, android, listings, signer, recorded) {
   const skip = (reason) => { console.warn(`::warning::${token} ${tag}: ${reason}; no Android package is listed.`); };
+  const named = recordedPackage(token, recorded);
+  if (recorded && !named) return null;
   const release = await request(`${api}${repo}/releases/tags/${encodeURIComponent(tag)}`, { optional: true });
-  const assets = ((await release?.json())?.assets ?? []).filter((asset) => asset.name.endsWith('.apk'));
+  const assets = ((await release?.json())?.assets ?? [])
+    .filter((asset) => named ? asset.name === named.asset : asset.name.endsWith('.apk'));
+  if (named && !assets.length) return skip(`the release does not carry ${named.asset}, which the registry attached`);
   const signed = [];
   for (const asset of assets) {
     try {
@@ -372,11 +401,15 @@ async function androidPackage(token, repo, tag, android, listings, signer) {
       console.warn(`${token} ${tag}: ${asset.name} is not a readable APK (${error.message})`);
     }
   }
-  if (!signed.length) return null;
+  if (!signed.length) return named ? skip(`${named.asset} is not signed by the Publisher`) : null;
   if (signed.length > 1) return skip(`${signed.map(({ asset }) => asset.name).join(' and ')} are both signed by the Publisher`);
   const [{ asset, info }] = signed;
   if (asset.size !== info.size) throw new Error(`${token}: ${asset.name} changed while it was being read.`);
   if (!/^sha256:[0-9a-f]{64}$/.test(asset.digest ?? '')) return skip(`GitHub reports no SHA-256 digest for ${asset.name}`);
+  if (named && (asset.digest !== `sha256:${named.sha256}` || asset.size !== named.size)) {
+    console.warn(`::warning::${token} ${tag}: ${asset.name} is signed by the Publisher and is not the file on record ` +
+      `(${asset.digest}, ${asset.size} bytes); it is listed, and releasing the version again brings the record up to date.`);
+  }
   if (listings.google?.id && listings.google.id !== info.package) {
     return skip(`${asset.name} is ${info.package}, and Google Play lists ${listings.google.id}`);
   }
@@ -390,7 +423,7 @@ async function androidPackage(token, repo, tag, android, listings, signer) {
 // Generate the same platform identities, permissions and localized metadata as the app's Day
 // website, from the reviewed tag's storefront. The package actually offered by the marketplace
 // can be older than that tag and can have a different bundle identifier from the Day project.
-async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarget, stage, signer) {
+async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarget, stage, signer, recorded) {
   const dir = await mkdtemp(join(stage, 'appindex-'));
   const file = join(dir, 'storefront.json');
   await writeFile(file, JSON.stringify(storefront));
@@ -426,7 +459,7 @@ async function appIndexEntry(app, storefront, listings, icon, screenshotsByTarge
       requiredDeviceCapabilities: requiredDeviceCapabilities ?? undefined, ageRatingRank: ageRatingRank ?? undefined } };
   }
   const android = entry.platforms.android;
-  const apk = android && await androidPackage(app.token, `${app.token}/${app.token}`, app.tag, android, listings, signer);
+  const apk = android && await androidPackage(app.token, `${app.token}/${app.token}`, app.tag, android, listings, signer, recorded);
   if (apk) {
     // The package states what the installed app is. The storefront states what its source asks for.
     android.applicationId = apk.package;
@@ -499,12 +532,51 @@ async function buildApp(submission, record, approved, market, stage, signer) {
   };
   // The client feed lists an app only while a store offers it.
   const live = Object.keys(stores).length > 0;
-  return { app, indexEntry: await appIndexEntry(app, storefront, listings, art.resource, shots.byTarget, stage, signer),
+  return { app, indexEntry: await appIndexEntry(app, storefront, listings, art.resource, shots.byTarget, stage, signer, record.packages),
     feed: live ? await feedApp(app, listings, art.bytes, join(stage, 'icons')) : null };
 }
 
+const listingFiles = ['catalog.json', 'appindex.v1.json', `${feedDirectory}/apps.json`];
+const exists = (path) => lstat(path).then(() => true, () => false);
+const strings = (value) => typeof value === 'string' ? [value]
+  : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
+
+// What the last refresh listed: this directory's own files when it has them, as a working copy
+// does, and otherwise what the site serves, as in the workflow, which starts from nothing.
+async function lastListing(output) {
+  const local = await Promise.all(listingFiles.map((file) => readFile(join(output, file), 'utf8').catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  })));
+  const [catalog, index, feed] = local.every((text) => text !== null) ? local.map((text) => JSON.parse(text))
+    : await Promise.all(listingFiles.map((file) => json(`${origin}/${file}`)));
+  return { catalog, index, feed };
+}
+
+// An app as the last refresh listed it, for one that could not be refreshed, or null for an app
+// that was not listed. The images its entries name are fetched from the site when this directory
+// does not have them.
+async function carriedOver(token, last, output, stage) {
+  const app = last.catalog.apps?.find((item) => item.token === token);
+  const indexEntry = last.index.apps?.find((item) => item.name === token);
+  if (!app || !indexEntry) return null;
+  const feed = last.feed.apps?.find((item) => item.token === token) ?? null;
+  const kinds = [['media/', /^[\w-]+\.webp$/, 'media'], [`${feedDirectory}/icons/`, /^[\w-]+\.png$/, 'icons']];
+  for (const text of new Set(strings([app, indexEntry, feed]))) {
+    const path = text.startsWith('/') ? text.slice(1) : text.startsWith(origin + '/') ? text.slice(origin.length + 1) : '';
+    const [prefix, name, directory] = kinds.find(([prefix]) => path.startsWith(prefix)) ?? [];
+    const file = prefix && path.slice(prefix.length);
+    if (!file || !name.test(file) || await exists(join(output, prefix, file))) continue;
+    const res = await request(`${origin}/${prefix}${file}`);
+    await writeFile(join(stage, directory, file), Buffer.from(await res.arrayBuffer()));
+  }
+  return { app, indexEntry, feed };
+}
+
+// Resolves to what could not be refreshed, one sentence each: `problems` is empty when every
+// app was. `pause` is how long an app's refresh waits before its second and last try.
 export async function refresh(output = defaultOutput, announcementsFile = defaultAnnouncements,
-  { signer = publisherSigner } = {}) {
+  { signer = publisherSigner, pause = 20_000 } = {}) {
   // Reject an invalid announcement before any request is made.
   const notices = await announcements(announcementsFile);
   const head = await json(`${api}${registry}/git/ref/heads/main`);
@@ -513,10 +585,18 @@ export async function refresh(output = defaultOutput, announcementsFile = defaul
     json(`${api}${registry}/git/trees/${registryCommit}?recursive=1`),
     json(raw(registry, registryCommit, 'state/published.json')),
     yaml(raw(registry, registryCommit, 'marketplace.yaml')),
-    json('https://api.appfair.cloud/v1/catalog'),
+    // The marketplace is a service of its own, and itself reads this site. When it cannot be
+    // read, the apps it distributes are held back and no others.
+    json('https://api.appfair.cloud/v1/catalog').then((data) => {
+      if (!Array.isArray(data?.apps)) throw new Error('unrecognized marketplace catalog');
+      return data;
+    }).catch((error) => {
+      console.warn(`The marketplace catalog could not be read: ${error.message}`);
+      return null;
+    }),
   ]);
-  if (tree.truncated || !published.apps || !approved.apps || !Array.isArray(market.apps)) {
-    throw new Error('Incomplete release registry or marketplace data.');
+  if (tree.truncated || !published.apps || !approved.apps) {
+    throw new Error('Incomplete release registry data.');
   }
   const paths = tree.tree.filter(({ type, path }) => type === 'blob' && /^apps\/[^/]+\.yaml$/.test(path));
   if (!paths.length) throw new Error('No submission manifests found in the registry.');
@@ -526,15 +606,41 @@ export async function refresh(output = defaultOutput, announcementsFile = defaul
     const media = join(stage, 'media'), icons = join(stage, 'icons');
     await mkdir(media);
     await mkdir(icons);
-    const publishedApps = [];
+    const publishedApps = [], problems = [];
+    let last, refreshed = 0, recorded = 0;
     for (const { path } of paths) {
       const token = path.slice('apps/'.length, -'.yaml'.length);
       const record = published.apps[token];
       if (!record) continue;
-      const submission = await publishedSubmission(path, token, registryCommit, record);
-      publishedApps.push(await buildApp(submission, record, approved, market, stage, signer));
+      recorded++;
+      const build = async () => buildApp(await publishedSubmission(path, token, registryCommit, record),
+        record, approved, market ?? { apps: [] }, stage, signer);
+      try {
+        if (!market && Object.values(approved.apps).some((config) => config?.repository === `${token}/${token}`)) {
+          throw new Error('The marketplace that distributes it could not be read.');
+        }
+        // Most failures are a request that did not get through, so an app is tried a second time.
+        publishedApps.push(await build().catch(async (error) => {
+          console.warn(`${token} ${record.tag}: ${error.message} Trying once more.`);
+          await new Promise((resolve) => setTimeout(resolve, pause));
+          return build();
+        }));
+        refreshed++;
+      } catch (error) {
+        // An app's own release must not hold back the others, and must not take the app out of
+        // the catalog either: it stays as it was last listed.
+        last ??= await lastListing(output);
+        const kept = await carriedOver(token, last, output, stage);
+        if (kept) publishedApps.push(kept);
+        problems.push(`${token} ${record.tag} could not be refreshed: ${error.message} ` + (kept
+          ? `The catalog keeps it as it was last listed, at ${kept.app.tag}.`
+          : 'It was not listed before, so it is left out.'));
+        console.warn(problems.at(-1));
+      }
     }
-    if (!publishedApps.length) throw new Error('The registry has no published submissions.');
+    if (!recorded) throw new Error('The registry has no published submissions.');
+    // With nothing refreshed there is nothing to deploy, and what is deployed stays.
+    if (!refreshed) throw new Error(`No app could be refreshed. ${problems.join(' ')}`);
     publishedApps.sort((a, b) => a.app.token.localeCompare(b.app.token, 'en'));
     const apps = publishedApps.map(({ app }) => app);
     const generatedAt = new Date().toISOString();
@@ -556,13 +662,25 @@ export async function refresh(output = defaultOutput, announcementsFile = defaul
     await rename(join(stage, 'apps.json'), join(output, feedDirectory, 'apps.json'));
     await rename(join(stage, 'appindex.v1.json'), join(output, 'appindex.v1.json'));
     await rename(join(stage, 'catalog.json'), join(output, 'catalog.json'));
-    console.log(`Refreshed ${apps.length} apps from ${registry}@${registryCommit}.`);
+    console.log(`Refreshed ${refreshed} app(s)${apps.length > refreshed ? `, and kept ${apps.length - refreshed} as last listed,` : ''} from ${registry}@${registryCommit}.`);
     console.log(`The client feed lists ${feed.apps.length} app(s) and ${notices.length} announcement(s).`);
+    return { problems };
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
 }
 
+// For the workflow. What was refreshed is deployed whatever else happened, so the command
+// succeeds; the step's `problems` output is what a later job fails the run on.
+async function report({ problems }) {
+  for (const problem of problems) console.log(`::error::${problem}`);
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `problems=${problems.length}\n`);
+  if (process.env.GITHUB_STEP_SUMMARY && problems.length) {
+    await appendFile(process.env.GITHUB_STEP_SUMMARY, ['### The catalog was deployed with apps that could not be refreshed', '',
+      ...problems.map((problem) => `- ${problem}`), ''].join('\n'));
+  }
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  refresh().catch((error) => { console.error(error); process.exitCode = 1; });
+  refresh().then(report).catch((error) => { console.error(error); process.exitCode = 1; });
 }
