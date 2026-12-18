@@ -1,15 +1,8 @@
 name: Build and deploy the App Fair catalog
 
-# GitHub starts scheduled runs late and drops many of them, most of all at the top of the hour.
-# In early December 2026 the hourly schedule ran two or three times a day. The schedule is
-# therefore only a fallback, set off the hour. appfair.cloud's Worker sends `catalog-published`
-# when the registry records a release or a store taking one: the registry tells it so at once,
-# and it also looks for itself every five minutes. It sends `catalog-stale` when the deployed
-# catalog has gone three hours without a refresh. The deploy job below tells the Worker in turn
-# that a catalog is deployed, so its F-Droid repository is derived from it straight away.
+# The Worker dispatches changes immediately and checks hourly for missed updates.
+# A catalog over three hours old triggers a refresh of external listings and the mirror.
 on:
-  schedule:
-    - cron: '23,53 * * * *'
   push:
     branches: [main]
   repository_dispatch:
@@ -142,11 +135,7 @@ jobs:
         if: steps.first-deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5
 
-      # The F-Droid repository at appfair.cloud is derived from the App Index that was just
-      # deployed. Its Worker reads the App Index every five minutes, behind this site's
-      # ten-minute cache. Told now, with this job's OIDC token, it reads the deployment itself;
-      # it answers 409 while the site still serves the document before, and is asked again.
-      # Nothing waits on this step: a message that does not arrive costs those minutes.
+      # The Worker persists this deployment and handles Pages cache delays in its queue.
       - name: Tell the F-Droid repository
         if: needs.build.outputs.generated != ''
         continue-on-error: true
@@ -156,26 +145,17 @@ jobs:
         run: |
           set -euo pipefail
           later() {
-            echo "::warning::The F-Droid repository at appfair.cloud was not told about this deployment ($1). It reads the App Index every five minutes, so it follows within about a quarter of an hour."
+            echo "::warning::The F-Droid repository at appfair.cloud was not told about this deployment ($1). The hourly reconciliation will check the App Index."
             exit 0
           }
           token=$(curl --fail --silent --show-error --max-time 30 \
             -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$SERVICE" | jq -r '.value // empty') || token=
           [ -n "$token" ] || later "this job could not get an OIDC token"
-          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            status=$(curl --silent --show-error --max-time 60 --output answer.json --write-out '%{http_code}' \
-              -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-              --data "{\"generated\":\"$GENERATED\"}" "$SERVICE/v1/deployed") || status=000
-            echo "attempt $attempt: $status $(head -c 300 answer.json 2> /dev/null || true)"
-            case "$status" in
-              200) exit 0 ;;
-              # The site's cache, or the Worker, has not caught up.
-              409 | 5?? | 000) sleep 15 ;;
-              *) later "it answered $status" ;;
-            esac
-          done
-          later "it could not read the App Index generated $GENERATED"
+          curl --fail-with-body --silent --show-error --max-time 30 --retry 3 --retry-connrefused \
+            -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+            --data "$(jq -cn --arg generated "$GENERATED" '{generated:$generated}')" \
+            "$SERVICE/v1/deployed" || later "the deployment callback failed"
 
   # Everything that could be refreshed is deployed by now, and what could not be is as it was.
   # This job is what makes such a run fail, so that someone looks: the build job's annotations

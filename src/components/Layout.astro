@@ -6,8 +6,10 @@ import 'appfair-appsite/src/theme.css';
 import '../style.css';
 import { locales, res } from '../generated/resources.mjs';
 import { catalogPath } from '../catalog.mjs';
+import { spotlightData } from '../spotlight.mjs';
 
 const { locale, app, title, description } = Astro.props;
+const spotlight = locale === 'en' && spotlightData(app?.marketplace);
 const ui = res.str(locale);
 const brandUi = brand.str(locale);
 const language = localeInfo(locale, 'en');
@@ -35,6 +37,7 @@ const project = 'https://appfair.org/';
   <meta name="description" content={description} />
   <title>{title}</title>
   <link rel="canonical" href={canonical(locale)} />
+  {spotlight && <script type="application/ld+json" is:inline set:html={JSON.stringify(spotlight).replaceAll('<', '\\u003c')} />}
   {locales.map(code => <link rel="alternate" hreflang={code} href={canonical(code)} />)}
   <link rel="alternate" hreflang="x-default" href={canonical('en')} />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />

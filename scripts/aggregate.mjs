@@ -140,6 +140,8 @@ export function marketplaceFor(repo, approved, catalog) {
   }
   return { version: app.shortVersion, build: app.bundleVersion, bundleId: app.bundleId,
     appleItemId: String(app.appleItemId), appleVersionId: String(app.appleVersionId), url: app.url,
+    // This version can differ from the registry release. The Worker currently dates it at ingestion.
+    date: app.date,
     minimumSystemVersion: app.minimumSystemVersion, requiredDeviceCapabilities: app.requiredDeviceCapabilities,
     size: app.size, ageRatingRank: app.ageRatingRank };
 }
@@ -631,6 +633,17 @@ export async function refresh(output = defaultOutput, announcementsFile = defaul
         // the catalog either: it stays as it was last listed.
         last ??= await lastListing(output);
         const kept = await carriedOver(token, last, output, stage);
+        // A working marketplace feed is authoritative even when another upstream failed.
+        // Never revive a withdrawn or superseded package from the previous static build.
+        if (kept && market && kept.indexEntry.platforms.ios?.distribution?.adp) {
+          const old = kept.indexEntry.platforms.ios.distribution.adp;
+          const current = marketplaceFor(`${token}/${token}`, approved, market);
+          if (!current || old.appleItemId !== current.appleItemId || old.appleVersionId !== current.appleVersionId) {
+            kept.app.marketplace = null;
+            delete kept.indexEntry.platforms.ios.distribution.adp;
+            if (!Object.keys(kept.indexEntry.platforms.ios.distribution).length) delete kept.indexEntry.platforms.ios.distribution;
+          }
+        }
         if (kept) publishedApps.push(kept);
         problems.push(`${token} ${record.tag} could not be refreshed: ${error.message} ` + (kept
           ? `The catalog keeps it as it was last listed, at ${kept.app.tag}.`

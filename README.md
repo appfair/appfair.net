@@ -31,9 +31,29 @@ A refresh writes `.catalog/catalog.json` and content-addressed WebP images under
 
 Each app is refreshed on its own, and tried a second time when the first try fails. An app that still cannot be refreshed, because its release is malformed, its tag was moved, or a request for it did not get through, keeps the entries the last refresh gave it, and the other apps are refreshed as usual. The last listing is read from `.catalog/` when it is there and from the deployed site otherwise, which is where a workflow run finds it. An app that was not listed before is left out until its release is right. When the marketplace catalog cannot be read, only the apps the marketplace distributes are kept back. `refresh()` resolves to the problems it met, and `npm run aggregate` prints each as an error annotation and still succeeds; it fails only when the registry cannot be read or no app could be refreshed, and then the last snapshot and the previous deployment stay as they are.
 
-The GitHub Pages workflow runs on pushes to main, manually, twice an hour on a schedule, and on `catalog-published`, `catalog-stale` or `marketplace-updated` repository dispatches. GitHub runs schedules late, sometimes by hours, so the dispatches are what keep the catalog current. The registry tells the appfair.cloud Worker when it has recorded a release, or a store taking one, and the Worker sends `catalog-published` at once. The Worker also compares the registry’s `state/published.json` with the deployed App Index every five minutes, for a message that did not arrive, and sends `catalog-stale` when the deployed catalog is more than three hours old. When the deployment is done, the workflow tells the Worker in turn (`POST https://api.appfair.cloud/v1/deployed`, under the job’s GitHub OIDC token), so the F-Droid repository is derived from the new App Index straight away. A failed Pages deployment is tried once more.
+The GitHub Pages workflow runs on pushes to main, manually, and on `catalog-published`, `catalog-stale` or `marketplace-updated` repository dispatches. appfair.cloud queues updates from the registry and marketplace. The Worker checks for a missing deployment after 30 minutes and reconciles hourly against the registry’s `state/published.json`. A catalog over three hours old triggers a rebuild to refresh external listings and the curated mirror. Pages retries a failed deployment once. On success the workflow sends the App Index generation time to `POST https://api.appfair.cloud/v1/deployed` with its GitHub OIDC token. The Worker queues the F-Droid refresh and retries while Pages caches catch up.
 
 The curated F-Droid repository under `/repo/` (`fdroid/README.md`) is built in the same workflow from f-droid.org’s index. When that cannot be fetched, or the index cannot be signed, the workflow deploys the catalog with the repository the site already serves. A run that kept anything as it was, an app or that repository, deploys and then fails in its `check` job, so that someone looks.
+
+## Spotlight
+
+Every Astro build generates `/spotlight-sitemap.xml` for [Applebot’s marketplace crawler](https://developer.apple.com/documentation/appstoreconnectapi/building-a-searchable-catalog-for-your-marketplace-app-for-inclusion-in-spotlight). It lists one English detail page per current iOS marketplace package. Each page includes a static `MobileApplication` JSON-LD block in its head. Applebot can read it without JavaScript. The build checks the sitemap and rendered metadata against the same catalog snapshot.
+
+The two Apple IDs and the date come from the marketplace version. The registry release can be a different version. The Worker currently reports ingestion time in `date`, so `datePublished` can precede availability by the time it took to publish the package. A cached package without a valid date or IDs is omitted with a build warning until the next successful refresh. Apps listed only in stores or on GitHub are ineligible. No region filters, ratings, or popularity scores are supplied.
+
+After deployment, verify that `https://appfair.net/spotlight-sitemap.xml` and its pages return HTTP 200 over HTTPS. [Check the existing configuration](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-marketplacesearchdetail) with `GET /v1/apps/6480579814/marketplaceSearchDetail`. If none exists, [register the sitemap](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-marketplacesearchdetails) once with `POST https://api.appstoreconnect.apple.com/v1/marketplaceSearchDetails` using an authorized App Store Connect token and the following body. The relationship identifies the App Fair marketplace itself.
+
+```json
+{
+  "data": {
+    "type": "marketplaceSearchDetails",
+    "attributes": { "catalogUrl": "https://appfair.net/spotlight-sitemap.xml" },
+    "relationships": { "app": { "data": { "type": "apps", "id": "6480579814" } } }
+  }
+}
+```
+
+If a different URL is already registered, update that search detail using its resource ID. Applebot discovers later changes through the same sitemap. The site build needs no App Store Connect credentials.
 
 ## Client feed
 

@@ -8,6 +8,7 @@ import test from 'node:test';
 import sharp from 'sharp';
 import { buildApk, manifestXml, rangeServer } from './apk.fixture.mjs';
 import { hasPlayListing, marketplaceFor, refresh, selectScreenshots, selectTargetScreenshots, validateAnnouncements } from './aggregate.mjs';
+import { spotlightData } from '../src/spotlight.mjs';
 
 test('selects localized phone images in the publisher’s order and resolves an implicit light theme', () => {
   const listing = [{ shot: 'second', theme: 'light' }, { shot: 'first', theme: 'dark' },
@@ -57,6 +58,15 @@ test('only published marketplace packages matching the registry’s repository a
   assert.equal(marketplaceFor(repo, approved, { apps: [] }), null);
 });
 
+test('Spotlight omits incomplete cached packages and malformed marketplace metadata', () => {
+  const pkg = { appleItemId: '123', appleVersionId: '456', date: '2026-02-28T00:01:02Z' };
+  assert.equal(spotlightData(pkg).datePublished, pkg.date);
+  for (const partial of [{ date: undefined }, { date: '2026-02-30T00:01:02Z' }, { date: '2026-01-01' },
+    { appleItemId: '' }, { appleVersionId: '1.0.0' }, { appleVersionId: '</script>' }]) {
+    assert.equal(spotlightData({ ...pkg, ...partial }), undefined);
+  }
+});
+
 test('indexes only reviewed, published apps and preserves the snapshot when a tag moves', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'appfair-registry-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -78,7 +88,7 @@ test('indexes only reviewed, published apps and preserves the snapshot when a ta
     [registryRaw + 'marketplace.yaml', { apps: { '123': { repository: repo, 'bundle-id': 'example.installed' } } }],
     ['https://api.appfair.cloud/v1/catalog', { apps: [{ repo, bundleId: 'example.installed',
       appleItemId: '123', appleVersionId: '456', url: 'https://packages.example.test/123/',
-      shortVersion: '0.9.0', bundleVersion: '7', minimumSystemVersion: '18.0',
+      shortVersion: '0.9.0', bundleVersion: '7', minimumSystemVersion: '18.0', date: '2025-12-12T10:11:12.987Z',
       size: 1024, requiredDeviceCapabilities: ['arm64'], ageRatingRank: 0 }] }],
     // A newer submission has landed. Its release is still pending publication.
     [registryRaw + path, { ...manifest, tag: 'v1.1.0', commit: 'd'.repeat(40) }],
@@ -110,6 +120,14 @@ test('indexes only reviewed, published apps and preserves the snapshot when a ta
   assert.equal(apps[0].website, 'https://example.test/project/');
   assert.deepEqual(apps[0].siteLocales, ['en', 'fr']);
   assert.equal(apps[0].galleryEnabled, false);
+  // Spotlight identifies the marketplace package, even without an App Store listing.
+  assert.deepEqual(spotlightData(apps[0].marketplace), {
+    '@context': 'https://schema.org/', '@type': 'MobileApplication', datePublished: '2025-12-12T10:11:12Z',
+    supportingData: { '@type': 'DataFeed', dataFeedElement: [
+      { '@type': 'PropertyValue', name: 'com.apple.alternativeDistribution.search.appleItemId', value: '123' },
+      { '@type': 'PropertyValue', name: 'com.apple.alternativeDistribution.search.appleVersionId', value: '456' },
+    ] },
+  });
   assert.ok((await readFile(join(directory, apps[0].icon))).length > 0);
   // The app has no store listing, so the client feed is written without it.
   const feed = await readFile(join(directory, 'api/v1/apps.json'), 'utf8');
@@ -151,6 +169,7 @@ test('indexes only reviewed, published apps and preserves the snapshot when a ta
   await refresh(directory);
   const optOut = await readFile(join(directory, 'catalog.json'), 'utf8');
   const [app] = JSON.parse(optOut).apps;
+  assert.equal(spotlightData(app.marketplace), undefined);
   assert.equal(JSON.parse(await readFile(indexFile, 'utf8')).apps[0].platforms.ios.distribution, undefined);
   assert.deepEqual(app.screenshots, {});
   assert.equal(app.galleryEnabled, false);
@@ -444,6 +463,12 @@ test('an unreachable marketplace holds back the apps it distributes and no other
     assert.equal(of(after, 'Fine-App')[0].title.en, renamed.storefront.metadata.en.name);
   }
   assert.ok(warnings.mock.calls.some((call) => /The marketplace catalog could not be read: HTTP 503/.test(call.arguments[0])));
+  responses.set(marketplace, { apps: [] });
+  responses.set(storefront('Lost-App'), new Response('unavailable', { status: 503 }));
+  await refresh(output, absent, { pause: 0 });
+  const [app, entry] = of(await listing(output), 'Lost-App');
+  assert.equal(app.marketplace, null);
+  assert.equal(entry.platforms.ios.distribution?.adp, undefined);
 });
 
 test('announcements are validated before they reach the client feed', async (t) => {

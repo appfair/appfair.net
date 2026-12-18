@@ -1,15 +1,18 @@
+import { deepStrictEqual } from 'node:assert';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
+import { spotlightData } from './src/spotlight.mjs';
 
 const root = (path) => fileURLToPath(new URL(path, import.meta.url));
 const publicDir = root('./.site-public/');
+const siteURL = 'https://appfair.net';
 const feedFile = 'api/v1/apps.json';
 const catalogs = ['catalog.json', 'appindex.v1.json', feedFile];
 process.env.DAYSITE_PUBLIC_DIR = root('./node_modules/daysite/public/');
 
 export default defineConfig({
-  site: 'https://appfair.net',
+  site: siteURL,
   publicDir,
   devToolbar: { enabled: false },
   integrations: [{
@@ -72,6 +75,26 @@ export default defineConfig({
             throw new Error('The client feed links to a page the site does not render: ' + page);
           }
         }
+        // Applebot must find the package metadata in the HTML without running JavaScript.
+        const sitemap = readFileSync(new URL('spotlight-sitemap.xml', dir), 'utf8');
+        const { apps } = JSON.parse(readFileSync(new URL('catalog.json', dir), 'utf8'));
+        const entries = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(match => match[1]);
+        const expected = [];
+        for (const { token, marketplace } of apps) {
+          const data = spotlightData(marketplace);
+          if (!data) {
+            if (marketplace) console.warn(`Skipping ${token} in Spotlight because its marketplace date or IDs are missing or invalid.`);
+            continue;
+          }
+          const path = `en/apps/${encodeURIComponent(token)}/`;
+          expected.push(new URL(path, siteURL).href);
+          const html = readFileSync(new URL(path + 'index.html', dir), 'utf8');
+          const head = html.split('</head>', 1)[0];
+          const scripts = head.matchAll(/<script\b[^>]*\btype="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/g);
+          const records = Array.from(scripts, match => JSON.parse(match[1])).filter(item => item['@type'] === 'MobileApplication');
+          deepStrictEqual(records, [data], 'Unexpected Spotlight metadata for ' + token);
+        }
+        deepStrictEqual(entries.sort(), expected.sort(), 'Spotlight sitemap does not match the marketplace catalog.');
       },
     },
   }],
